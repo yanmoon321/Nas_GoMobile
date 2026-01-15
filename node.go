@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +22,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/pion/stun"
+	"github.com/wlynxg/anet"
 
 	_ "github.com/libp2p/go-libp2p/p2p/host/autonat/pb"
 	_ "github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoreds/pb"
@@ -30,21 +33,44 @@ import (
 	_ "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/pb"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	_ "github.com/libp2p/go-libp2p/p2p/protocol/holepunch/pb"
-	identify "github.com/libp2p/go-libp2p/p2p/protocol/identify"
+	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
 	_ "github.com/libp2p/go-libp2p/p2p/protocol/identify/pb"
 	_ "github.com/libp2p/go-libp2p/p2p/security/noise/pb"
-	quic "github.com/libp2p/go-libp2p/p2p/transport/quic"
-	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+
+	// quic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	// "github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	_ "github.com/libp2p/go-libp2p/p2p/transport/webrtc/pb"
 
 	"github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 
 	log "github.com/ipfs/go-log/v2"
 
 	_ "golang.org/x/mobile/bind"
 )
 
+func init() {
+	// 初始化随机数种子
+	mrand.Seed(time.Now().UnixNano())
+}
+
 var logger = log.Logger("nasapp")
+
+// ============================================================================
+// 公网地址探测结果（全局变量）
+// ============================================================================
+
+var (
+	// STUN 探测结果 (IP:Port，最准确，用于 UDP/QUIC)
+	stunIP   string
+	stunPort int
+
+	// HTTP 探测结果 (只有 IP，兜底)
+	httpIP string
+
+	// 保护锁
+	publicAddrMu sync.RWMutex
+)
 
 // ============================================================================
 // 常量配置
@@ -131,6 +157,10 @@ type MobileNode struct {
 
 	// 消息回调处理器
 	msgHandler MessageHandler
+
+	// 当前监听的端口（用于动态添加监听地址）
+	tcpPort int
+	udpPort int
 }
 
 // StartHostResult 启动主机的返回结果（gomobile 兼容）
@@ -157,6 +187,27 @@ func NewMobileNode() *MobileNode {
 // privKeyBytes: 如果提供，将用于创建libp2p主机；否则将生成新的随机密钥.
 // 返回 StartHostResult，包含 PeerID 和私钥（如果是新生成的）
 func (n *MobileNode) StartHost(privKeyBytes []byte) (*StartHostResult, error) {
+	// ========== 强制引用，防止 gomobile DCE ==========
+	// holepunch
+	_ = holepunch.ErrClosed
+	_ = holepunch.Protocol
+	_ = holepunch.StreamTimeout
+	_ = holepunch.ErrHolePunchActive
+
+	// identify - 关键！用于交换 observed addresses
+	_ = identify.ID
+	_ = identify.HasConsistentTransport
+
+	// autonatv2 - 关键！用于检测公网 IP:Port
+	_ = autonatv2.ServiceName
+	_ = autonatv2.ErrNoPeers
+	_, _ = autonatv2.New(nil)
+
+	// circuitv2/client
+	_ = client.StreamTimeout
+	_ = client.DialTimeout
+	_ = client.DialRelayTimeout
+	_ = client.HopTagWeight
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -211,17 +262,94 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (*StartHostResult, error) {
 	// 获取默认中继地址
 	relayAddrInfo := getDefaultRelayAddrInfo()
 
+	// 使用 anet 获取本地 IP（Android 专用）
+	localIPs := getLocalIPsFromAnet()
+	fmt.Printf("[StartHost] anet 发现的内网 IP: %v\n", localIPs)
+
+	// 随机选择可用端口
+	tcpPort := findAvailablePort("tcp")
+	udpPort := findAvailablePort("udp")
+	fmt.Printf("[StartHost] 选择端口: TCP=%d, UDP=%d\n", tcpPort, udpPort)
+
+	// 保存端口到结构体（用于动态添加监听地址）
+	n.tcpPort = tcpPort
+	n.udpPort = udpPort
+
+	// 构建监听地址列表：0.0.0.0 + 内网 IP
+	listenAddrs := []string{
+		fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", tcpPort),
+		fmt.Sprintf("/ip4/0.0.0.0/udp/%d/quic-v1", udpPort),
+	}
+	// 追加内网 IP 的监听地址
+	for _, ip := range localIPs {
+		listenAddrs = append(listenAddrs,
+			fmt.Sprintf("/ip4/%s/tcp/%d", ip, tcpPort),
+			fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", ip, udpPort),
+		)
+	}
+	fmt.Printf("[StartHost] 监听地址: %v\n", listenAddrs)
+
 	opts := []libp2p.Option{
-		libp2p.ListenAddrStrings("/ip4/0.0.0.0/tcp/0", "/ip4/0.0.0.0/udp/0/quic-v1"),
-		libp2p.Transport(quic.NewTransport),
-		libp2p.Transport(tcp.NewTCPTransport),
-		libp2p.Identity(privKey), // 使用固定私钥，确保 PeerID 不变
-		libp2p.EnableAutoNATv2(),
+		libp2p.Identity(privKey),
+		libp2p.ListenAddrStrings(listenAddrs...),
 		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{relayAddrInfo}),
+		libp2p.EnableHolePunching(),
+		libp2p.EnableAutoNATv2(),
 		libp2p.ForceReachabilityPrivate(),
 		libp2p.AddrsFactory(func(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
-			// 从 STUN 或其他方式获取的公网地址
-			return addrs
+			// 调试：打印输入地址
+			fmt.Printf("[AddrsFactory] 输入地址数量: %d\n", len(addrs))
+			for i, addr := range addrs {
+				fmt.Printf("[AddrsFactory] 输入[%d]: %s\n", i, addr.String())
+			}
+
+			result := make([]multiaddr.Multiaddr, 0, len(addrs)+4)
+
+			// 1. 保留原有地址（过滤 127.0.0.1，但保留中继地址和内网地址）
+			for _, addr := range addrs {
+				s := addr.String()
+				if strings.Contains(s, "/ip4/127.0.0.1/") && !strings.Contains(s, "p2p-circuit") {
+					continue
+				}
+				result = append(result, addr)
+			}
+
+			// 读取公网地址探测结果
+			publicAddrMu.RLock()
+			sIP, sPort := stunIP, stunPort
+			hIP := httpIP
+			publicAddrMu.RUnlock()
+
+			// 2. STUN 探测的地址（最准确，优先）
+			if sIP != "" && sPort > 0 {
+				if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", sIP, sPort)); err == nil {
+					if !containsAddr(result, ma) {
+						result = append(result, ma)
+					}
+				}
+			}
+
+			// 3. HTTP 探测的 IP + 本地端口（兜底）
+			if hIP != "" {
+				if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/tcp/%d", hIP, tcpPort)); err == nil {
+					if !containsAddr(result, ma) {
+						result = append(result, ma)
+					}
+				}
+				if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", hIP, udpPort)); err == nil {
+					if !containsAddr(result, ma) {
+						result = append(result, ma)
+					}
+				}
+			}
+
+			// 调试：打印输出地址
+			fmt.Printf("[AddrsFactory] 输出地址数量: %d\n", len(result))
+			for i, addr := range result {
+				fmt.Printf("[AddrsFactory] 输出[%d]: %s\n", i, addr.String())
+			}
+
+			return result
 		}),
 	}
 
@@ -232,14 +360,9 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (*StartHostResult, error) {
 	}
 	n.h = h
 
-	ids, err := identify.NewIDService(h)
-	if err != nil {
-		return nil, fmt.Errorf("创建 Identify 服务失败: %v", err)
-	}
-	ids.Start()
-	if _, err := holepunch.NewService(h, ids, func() []multiaddr.Multiaddr { return h.Addrs() }); err != nil {
-		return nil, fmt.Errorf("failed to create hole punch service: %w", err)
-	}
+	// 启动公网地址探测（STUN + HTTP 并行，异步执行）
+	fmt.Println("正在探测公网地址...")
+	go detectPublicAddresses()
 
 	fmt.Printf("App Host 启动成功. 节点ID: %s\n", n.h.ID().String())
 	for _, addr := range n.h.Addrs() {
@@ -309,6 +432,184 @@ func (n *MobileNode) IsConnected() bool {
 	// 中继连接可能是 Limited 状态，也算连接成功
 	connectedness := n.h.Network().Connectedness(n.targetPeer.ID)
 	return connectedness == network.Connected || connectedness == network.Limited
+}
+
+// RefreshListenAddrs 刷新监听地址（网络变化时调用）
+// 获取当前内网 IP，动态添加新的监听地址
+// 用于 WiFi 断开重连后重新监听新的内网 IP
+func (n *MobileNode) RefreshListenAddrs() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.h == nil {
+		return fmt.Errorf("节点未启动")
+	}
+
+	if n.tcpPort == 0 || n.udpPort == 0 {
+		return fmt.Errorf("端口未初始化")
+	}
+
+	// 获取当前内网 IP
+	localIPs := getLocalIPsFromAnet()
+	fmt.Printf("[RefreshListenAddrs] anet 发现的内网 IP: %v\n", localIPs)
+
+	if len(localIPs) == 0 {
+		fmt.Println("[RefreshListenAddrs] 未发现内网 IP，跳过")
+		return nil
+	}
+
+	// 获取当前已监听的地址
+	currentAddrs := n.h.Network().ListenAddresses()
+	currentAddrSet := make(map[string]bool)
+	for _, addr := range currentAddrs {
+		currentAddrSet[addr.String()] = true
+	}
+	fmt.Printf("[RefreshListenAddrs] 当前监听地址: %v\n", currentAddrs)
+
+	// 为新的内网 IP 添加监听
+	addedCount := 0
+	for _, ip := range localIPs {
+		// TCP 地址
+		tcpAddrStr := fmt.Sprintf("/ip4/%s/tcp/%d", ip, n.tcpPort)
+		if !currentAddrSet[tcpAddrStr] {
+			tcpAddr, err := multiaddr.NewMultiaddr(tcpAddrStr)
+			if err != nil {
+				fmt.Printf("[RefreshListenAddrs] 解析 TCP 地址失败: %v\n", err)
+				continue
+			}
+			if err := n.h.Network().Listen(tcpAddr); err != nil {
+				fmt.Printf("[RefreshListenAddrs] 监听 TCP %s 失败: %v\n", tcpAddrStr, err)
+			} else {
+				fmt.Printf("[RefreshListenAddrs] 成功添加 TCP 监听: %s\n", tcpAddrStr)
+				addedCount++
+			}
+		}
+
+		// QUIC 地址
+		udpAddrStr := fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", ip, n.udpPort)
+		if !currentAddrSet[udpAddrStr] {
+			udpAddr, err := multiaddr.NewMultiaddr(udpAddrStr)
+			if err != nil {
+				fmt.Printf("[RefreshListenAddrs] 解析 UDP 地址失败: %v\n", err)
+				continue
+			}
+			if err := n.h.Network().Listen(udpAddr); err != nil {
+				fmt.Printf("[RefreshListenAddrs] 监听 QUIC %s 失败: %v\n", udpAddrStr, err)
+			} else {
+				fmt.Printf("[RefreshListenAddrs] 成功添加 QUIC 监听: %s\n", udpAddrStr)
+				addedCount++
+			}
+		}
+	}
+
+	// 打印更新后的监听地址
+	newAddrs := n.h.Network().ListenAddresses()
+	fmt.Printf("[RefreshListenAddrs] 更新后监听地址数量: %d, 新增: %d\n", len(newAddrs), addedCount)
+	for i, addr := range newAddrs {
+		fmt.Printf("[RefreshListenAddrs] 监听[%d]: %s\n", i, addr.String())
+	}
+
+	// 重新探测公网地址（网络变化后公网 IP 可能也变了）
+	go detectPublicAddresses()
+
+	return nil
+}
+
+// ConnectionInfo 连接信息结构体（gomobile 兼容）
+type ConnectionInfo struct {
+	// 连接类型: "disconnected", "relay", "direct_lan", "direct_holepunch"
+	Type string
+	// 远端地址（用于判断连接类型）
+	RemoteAddr string
+	// 是否通过中继
+	IsRelay bool
+	// 是否是内网直连
+	IsLan bool
+	// 连接状态: "Connected", "Limited", "NotConnected"
+	Connectedness string
+}
+
+// GetConnectionInfo 获取当前与目标节点的连接信息
+// 用于判断是 LAN 直连、打洞直连还是中继连接
+func (n *MobileNode) GetConnectionInfo() *ConnectionInfo {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	info := &ConnectionInfo{
+		Type:          "disconnected",
+		RemoteAddr:    "",
+		IsRelay:       false,
+		IsLan:         false,
+		Connectedness: "NotConnected",
+	}
+
+	if n.h == nil || n.targetPeer.ID == "" {
+		return info
+	}
+
+	// 获取连接状态
+	connectedness := n.h.Network().Connectedness(n.targetPeer.ID)
+	switch connectedness {
+	case network.Connected:
+		info.Connectedness = "Connected"
+	case network.Limited:
+		info.Connectedness = "Limited"
+	default:
+		info.Connectedness = "NotConnected"
+		return info
+	}
+
+	// 获取与目标节点的所有连接
+	conns := n.h.Network().ConnsToPeer(n.targetPeer.ID)
+	if len(conns) == 0 {
+		return info
+	}
+
+	// 分析连接类型（优先级：内网直连 > 打洞直连 > 中继）
+	// 可能同时存在多个连接（如中继 + 直连），需要找到最优的
+	var relayAddr, lanAddr, directAddr string
+
+	for _, conn := range conns {
+		remoteMA := conn.RemoteMultiaddr()
+		remoteAddr := remoteMA.String()
+
+		// 1. 中继连接（优先级最低）
+		if strings.Contains(remoteAddr, "p2p-circuit") {
+			if relayAddr == "" {
+				relayAddr = remoteAddr
+			}
+			continue
+		}
+
+		// 2. 内网直连（优先级最高）
+		if ip, err := manet.ToIP(remoteMA); err == nil && ip.IsPrivate() {
+			lanAddr = remoteAddr
+			break // 内网直连是最优的，直接退出
+		}
+
+		// 3. 公网直连（打洞成功，优先级次高）
+		if directAddr == "" {
+			directAddr = remoteAddr
+		}
+	}
+
+	// 根据优先级设置最终类型
+	switch {
+	case lanAddr != "":
+		info.Type = "direct_lan"
+		info.RemoteAddr = lanAddr
+		info.IsLan = true
+	case directAddr != "":
+		info.Type = "direct_holepunch"
+		info.RemoteAddr = directAddr
+	case relayAddr != "":
+		info.Type = "relay"
+		info.RemoteAddr = relayAddr
+		info.IsRelay = true
+	}
+
+	logger.Debugf("[GetConnectionInfo] 类型: %s, 远端: %s", info.Type, info.RemoteAddr)
+	return info
 }
 
 // StartProxy 会启动本地HTTP代理服务器.
@@ -429,25 +730,25 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 	// 取消超时限制（大文件传输）
 	stream.SetDeadline(time.Time{})
 
-	fmt.Printf("stream流程 1开始写流 rid=%d Method=%s Path=%s ContentLength=%d\n", rid, r.Method, r.URL.Path, r.ContentLength)
+	// fmt.Printf("stream流程 1开始写流 rid=%d Method=%s Path=%s ContentLength=%d\n", rid, r.Method, r.URL.Path, r.ContentLength)
 
 	if err := r.Write(stream); err != nil {
 		fmt.Printf("Failed to write request rid=%d: %v\n", rid, err)
 		http.Error(w, fmt.Sprintf("failed to write request: %v", err), http.StatusBadGateway)
 		return
 	}
-	fmt.Printf("stream流程 2结束写流 rid=%d\n", rid)
+	// fmt.Printf("stream流程 2结束写流 rid=%d\n", rid)
 
 	// 读取响应阶段
 	stream.SetReadDeadline(time.Now().Add(300 * time.Second))
 
-	fmt.Printf("stream流程 3开始读取响应 rid=%d...\n", rid)
+	// fmt.Printf("stream流程 3开始读取响应 rid=%d...\n", rid)
 	resp, err := http.ReadResponse(bufio.NewReader(stream), r)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to read response: %v", err), http.StatusBadGateway)
 		return
 	}
-	fmt.Printf("stream流程 4结束读取响应 rid=%d status=%s\n", rid, resp.Status)
+	// fmt.Printf("stream流程 4结束读取响应 rid=%d status=%s\n", rid, resp.Status)
 	defer resp.Body.Close()
 
 	// 复制响应头
@@ -867,4 +1168,239 @@ func init() {
 	log.SetLogLevel("p2p-holepunch", "debug")
 	log.SetLogLevel("p2p-circuit", "debug")
 	log.SetLogLevel("autonat", "debug")
+}
+
+// ============================================================================
+// 地址探测函数
+// ============================================================================
+
+// detectPublicAddresses 并行执行 STUN 和 HTTP 探测
+func detectPublicAddresses() {
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// STUN 探测（优先，能获取准确的 IP:Port）
+	go func() {
+		defer wg.Done()
+		ip, port := detectWithSTUN()
+		if ip != "" && port > 0 {
+			publicAddrMu.Lock()
+			stunIP = ip
+			stunPort = port
+			publicAddrMu.Unlock()
+			fmt.Printf("🎯 STUN 探测成功: %s:%d\n", ip, port)
+		}
+	}()
+
+	// HTTP 探测（兜底，只能获取 IP）
+	go func() {
+		defer wg.Done()
+		ip := detectWithHTTP()
+		if ip != "" {
+			publicAddrMu.Lock()
+			httpIP = ip
+			publicAddrMu.Unlock()
+			fmt.Printf("🌐 HTTP 探测成功: %s\n", ip)
+		}
+	}()
+
+	wg.Wait()
+	fmt.Println("公网地址探测完成")
+}
+
+// detectWithSTUN 使用 STUN 协议探测公网 IP:Port
+func detectWithSTUN() (string, int) {
+	// 公共 STUN 服务器列表
+	stunServers := []string{
+		"stun.l.google.com:19302",
+		"stun1.l.google.com:19302",
+		"stun.cloudflare.com:3478",
+		"stun.stunprotocol.org:3478",
+	}
+
+	for _, server := range stunServers {
+		ip, port, err := doSTUNRequest(server)
+		if err == nil && ip != "" && port > 0 {
+			return ip, port
+		}
+		fmt.Printf("STUN %s 失败: %v\n", server, err)
+	}
+	return "", 0
+}
+
+// doSTUNRequest 执行单个 STUN 请求
+func doSTUNRequest(serverAddr string) (string, int, error) {
+	// 创建 UDP 连接
+	conn, err := net.Dial("udp", serverAddr)
+	if err != nil {
+		return "", 0, fmt.Errorf("连接失败: %w", err)
+	}
+	defer conn.Close()
+
+	// 设置超时
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	// 构建 STUN Binding Request
+	message := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
+
+	// 发送请求
+	if _, err := conn.Write(message.Raw); err != nil {
+		return "", 0, fmt.Errorf("发送失败: %w", err)
+	}
+
+	// 读取响应
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return "", 0, fmt.Errorf("读取失败: %w", err)
+	}
+
+	// 解析响应
+	response := new(stun.Message)
+	response.Raw = buf[:n]
+	if err := response.Decode(); err != nil {
+		return "", 0, fmt.Errorf("解析失败: %w", err)
+	}
+
+	// 提取 XOR-MAPPED-ADDRESS
+	var xorAddr stun.XORMappedAddress
+	if err := xorAddr.GetFrom(response); err != nil {
+		// 尝试 MAPPED-ADDRESS
+		var mappedAddr stun.MappedAddress
+		if err := mappedAddr.GetFrom(response); err != nil {
+			return "", 0, fmt.Errorf("无法获取地址: %w", err)
+		}
+		return mappedAddr.IP.String(), mappedAddr.Port, nil
+	}
+
+	return xorAddr.IP.String(), xorAddr.Port, nil
+}
+
+// detectWithHTTP 使用 HTTP 服务探测公网 IP（兜底）
+func detectWithHTTP() string {
+	client := &http.Client{Timeout: 5 * time.Second}
+	services := []string{
+		"https://api.ipify.org",
+		"https://ifconfig.me/ip",
+		"https://icanhazip.com",
+	}
+
+	for _, svc := range services {
+		resp, err := client.Get(svc)
+		if err != nil {
+			continue
+		}
+
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			continue
+		}
+
+		ipStr := trimWhitespace(string(body))
+		if ip := net.ParseIP(ipStr); ip != nil && ip.To4() != nil {
+			return ipStr
+		}
+	}
+	return ""
+}
+
+// trimWhitespace 去除字符串首尾空白
+func trimWhitespace(s string) string {
+	for len(s) > 0 && (s[0] == ' ' || s[0] == '\n' || s[0] == '\r' || s[0] == '\t') {
+		s = s[1:]
+	}
+	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\n' || s[len(s)-1] == '\r' || s[len(s)-1] == '\t') {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// findAvailablePort 随机选择一个可用端口
+// network: "tcp" 或 "udp"
+// 返回一个在 30000-59999 范围内的可用端口
+func findAvailablePort(network string) int {
+	const minPort = 30000
+	const maxPort = 59999
+	const maxAttempts = 100
+
+	for i := 0; i < maxAttempts; i++ {
+		port := minPort + mrand.Intn(maxPort-minPort+1)
+		if isPortAvailable(network, port) {
+			return port
+		}
+	}
+	// 如果随机选择失败，让系统分配（返回 0 会让系统选择）
+	// 但这可能导致内网 IP 监听失败，所以尽量避免
+	fmt.Printf("[findAvailablePort] 警告: 无法找到可用的 %s 端口，使用默认端口\n", network)
+	if network == "tcp" {
+		return 39911
+	}
+	return 40632
+}
+
+// isPortAvailable 检测端口是否可用
+func isPortAvailable(network string, port int) bool {
+	addr := fmt.Sprintf(":%d", port)
+	if network == "tcp" {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return false
+		}
+		ln.Close()
+		return true
+	}
+	// UDP
+	conn, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// getLocalIPsFromAnet 使用 anet 库获取本地 IPv4 地址（Android 专用）
+func getLocalIPsFromAnet() []string {
+	var result []string
+	interfaces, err := anet.Interfaces()
+	if err != nil {
+		fmt.Printf("anet.Interfaces 失败: %v\n", err)
+		return result
+	}
+
+	for _, iface := range interfaces {
+		// 跳过 loopback 和未启用的接口
+		if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, _ := anet.InterfaceAddrsByInterface(&iface)
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				result = append(result, ip4.String())
+			}
+		}
+	}
+	fmt.Printf("anet 发现内网 IP: %v\n", result)
+	return result
+}
+
+// containsAddr 检查地址列表中是否已包含指定地址
+func containsAddr(addrs []multiaddr.Multiaddr, target multiaddr.Multiaddr) bool {
+	targetStr := target.String()
+	for _, addr := range addrs {
+		if addr.String() == targetStr {
+			return true
+		}
+	}
+	return false
 }
