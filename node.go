@@ -70,7 +70,15 @@ var (
 
 	// 保护锁
 	publicAddrMu sync.RWMutex
+
+	enableAddrsFactoryLog = false
 )
+
+func SetAddrsFactoryLogEnabled(enabled bool) {
+	publicAddrMu.Lock()
+	enableAddrsFactoryLog = enabled
+	publicAddrMu.Unlock()
+}
 
 // ============================================================================
 // 常量配置
@@ -297,10 +305,15 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (*StartHostResult, error) {
 		libp2p.EnableAutoNATv2(),
 		libp2p.ForceReachabilityPrivate(),
 		libp2p.AddrsFactory(func(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
-			// 调试：打印输入地址
-			fmt.Printf("[AddrsFactory] 输入地址数量: %d\n", len(addrs))
-			for i, addr := range addrs {
-				fmt.Printf("[AddrsFactory] 输入[%d]: %s\n", i, addr.String())
+			publicAddrMu.RLock()
+			logEnabled := enableAddrsFactoryLog
+			publicAddrMu.RUnlock()
+
+			if logEnabled {
+				fmt.Printf("[AddrsFactory] 输入地址数量: %d\n", len(addrs))
+				for i, addr := range addrs {
+					fmt.Printf("[AddrsFactory] 输入[%d]: %s\n", i, addr.String())
+				}
 			}
 
 			result := make([]multiaddr.Multiaddr, 0, len(addrs)+4)
@@ -343,10 +356,11 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (*StartHostResult, error) {
 				}
 			}
 
-			// 调试：打印输出地址
-			fmt.Printf("[AddrsFactory] 输出地址数量: %d\n", len(result))
-			for i, addr := range result {
-				fmt.Printf("[AddrsFactory] 输出[%d]: %s\n", i, addr.String())
+			if logEnabled {
+				fmt.Printf("[AddrsFactory] 输出地址数量: %d\n", len(result))
+				for i, addr := range result {
+					fmt.Printf("[AddrsFactory] 输出[%d]: %s\n", i, addr.String())
+				}
 			}
 
 			return result
@@ -518,7 +532,10 @@ func (n *MobileNode) RefreshListenAddrs() error {
 // ConnectionInfo 连接信息结构体（gomobile 兼容）
 type ConnectionInfo struct {
 	// 连接类型: "disconnected", "relay", "direct_lan", "direct_holepunch"
-	Type string
+	Type              string
+	PrimaryPath       string
+	AvailablePathMask int
+	ProxyRunning      bool
 	// 远端地址（用于判断连接类型）
 	RemoteAddr string
 	// 是否通过中继
@@ -536,11 +553,14 @@ func (n *MobileNode) GetConnectionInfo() *ConnectionInfo {
 	defer n.mu.RUnlock()
 
 	info := &ConnectionInfo{
-		Type:          "disconnected",
-		RemoteAddr:    "",
-		IsRelay:       false,
-		IsLan:         false,
-		Connectedness: "NotConnected",
+		Type:              "disconnected",
+		PrimaryPath:       "disconnected",
+		AvailablePathMask: 0,
+		ProxyRunning:      n.proxySrv != nil,
+		RemoteAddr:        "",
+		IsRelay:           false,
+		IsLan:             false,
+		Connectedness:     "NotConnected",
 	}
 
 	if n.h == nil || n.targetPeer.ID == "" {
@@ -606,6 +626,17 @@ func (n *MobileNode) GetConnectionInfo() *ConnectionInfo {
 		info.Type = "relay"
 		info.RemoteAddr = relayAddr
 		info.IsRelay = true
+	}
+
+	info.PrimaryPath = info.Type
+	if lanAddr != "" {
+		info.AvailablePathMask |= 1
+	}
+	if directAddr != "" {
+		info.AvailablePathMask |= 2
+	}
+	if relayAddr != "" {
+		info.AvailablePathMask |= 4
 	}
 
 	logger.Debugf("[GetConnectionInfo] 类型: %s, 远端: %s", info.Type, info.RemoteAddr)
@@ -983,29 +1014,64 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		return false, err
 	}
 
-	// 条件释放旧的中继预留：当强制重连或中继变化时
-	if n.relayPeer.ID != "" && (force || n.relayPeer.ID != relayInfo.ID) {
-		fmt.Println("释放旧的中继预留以重建连接...")
+	// 条件释放旧的中继预留：仅当中继地址变化时
+	// 修复：移除 force 条件，避免网络切换时不必要地断开中继
+	// 即使 force=true，如果中继地址相同，也保持连接不中断（make-before-break 原则）
+	if n.relayPeer.ID != "" && n.relayPeer.ID != relayInfo.ID {
+		fmt.Println("释放旧的中继预留以重建连接（中继地址变化）...")
 		n.releaseRelayReservation()
 	}
 
 	// 清除 backoff 记录，避免 "dial backoff" 错误
 	n.clearPeerBackoff(relayInfo.ID)
 
-	// 连接到中继
-	if err := n.h.Connect(n.ctx, relayInfo); err != nil {
-		return false, fmt.Errorf("连接中继失败: %v", err)
-	}
-	fmt.Println("连接中继成功...")
+	// 连接到中继（如果已连接则跳过）
+	// 连接到中继（如果已连接则跳过）
+	if n.relayPeer.ID == relayInfo.ID {
+		// 如果强制重连，先断开现有连接
+		if force {
+			fmt.Println("强制重连模式，主动断开与中继的现有连接...")
+			if err := n.h.Network().ClosePeer(relayInfo.ID); err != nil {
+				fmt.Printf("断开中继连接警告: %v\n", err)
+			}
+			// 清除 Backoff 以便立即重连
+			n.clearPeerBackoff(relayInfo.ID)
+		} else {
+			// 检查中继连接是否仍然有效
+			connectedness := n.h.Network().Connectedness(relayInfo.ID)
+			if connectedness == network.Connected || connectedness == network.Limited {
+				fmt.Println("中继连接已存在且有效，跳过重连...")
+				// 即使跳过重连，也要确保预留逻辑继续执行（下面会检查）
+				goto CHECK_RESERVATION
+			}
+		}
 
-	// 在中继上订阅一个位置（预热）
-	reservation, rerr := client.Reserve(n.ctx, n.h, relayInfo)
-	if rerr != nil {
-		// 预留失败不致命，继续流程，但打印提示以便诊断
-		fmt.Printf("中继位置订阅失败（继续）：%v\n", rerr)
+		fmt.Println("正在连接中继...")
+		if err := n.h.Connect(n.ctx, relayInfo); err != nil {
+			return false, fmt.Errorf("连接中继失败: %v", err)
+		}
+		fmt.Println("连接中继成功...")
 	} else {
-		fmt.Printf("中继位置订阅成功，到期时间: %v\n", reservation.Expiration.Format("2006-01-02 15:04:05"))
-		n.relayReserv = reservation
+		if err := n.h.Connect(n.ctx, relayInfo); err != nil {
+			return false, fmt.Errorf("连接中继失败: %v", err)
+		}
+		fmt.Println("连接中继成功...")
+	}
+
+CHECK_RESERVATION:
+	// 在中继上订阅一个位置（预热）
+	// 如果已有预留且未过期，跳过重新订阅
+	if n.relayReserv == nil || n.relayReserv.Expiration.Before(time.Now()) {
+		reservation, rerr := client.Reserve(n.ctx, n.h, relayInfo)
+		if rerr != nil {
+			// 预留失败不致命，继续流程，但打印提示以便诊断
+			fmt.Printf("中继位置订阅失败（继续）：%v\n", rerr)
+		} else {
+			fmt.Printf("中继位置订阅成功，到期时间: %v\n", reservation.Expiration.Format("2006-01-02 15:04:05"))
+			n.relayReserv = reservation
+		}
+	} else {
+		fmt.Printf("中继预留仍然有效，跳过重新订阅（到期时间: %v）\n", n.relayReserv.Expiration.Format("2006-01-02 15:04:05"))
 	}
 	n.relayPeer = relayInfo
 
