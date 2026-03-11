@@ -1,3 +1,6 @@
 # Nas_GoMobile
 
-gomobile bind -target=android -androidapi 28 -ldflags="-checklinkname=0" -o ../whisper_client/android/app/libs/nasapp.aar .
+windows 编译 gomobile bind -target=android -androidapi 28 -ldflags="-checklinkname=0" -o ../whisper_client/android/app/libs/nasapp.aar .
+
+
+mac 编译  gomobile bind -target=ios -o /Users/dh/Documents/workplace/wxb/whisper_client/nasapp.xcframework
