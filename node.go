@@ -57,6 +57,8 @@ func init() {
 
 var logger = log.Logger("nasapp")
 
+const relayReconnectCooldown = 3 * time.Second
+
 // ============================================================================
 // 公网地址探测结果（全局变量）
 // ============================================================================
@@ -260,6 +262,22 @@ type MobileNode struct {
 	// 当前监听的端口（用于动态添加监听地址）
 	tcpPort int
 	udpPort int
+
+	// Go 侧连接事务流水号，用于串联一次 doConnect 的底层日志
+	connectSequence uint64
+}
+
+func (n *MobileNode) nextConnectTraceLocked() string {
+	n.connectSequence++
+	return fmt.Sprintf("goconn#%d", n.connectSequence)
+}
+
+func logConnectTrace(trace string, format string, args ...any) {
+	prefix := "[doConnect]"
+	if strings.TrimSpace(trace) != "" {
+		prefix = "[" + trace + "]"
+	}
+	fmt.Printf("%s %s\n", prefix, fmt.Sprintf(format, args...))
 }
 
 // StartHostResult 启动主机的返回结果（gomobile 兼容）
@@ -1165,40 +1183,11 @@ func (n *MobileNode) ensureTargetReacquire(reason string) {
 }
 
 func (n *MobileNode) ensureTargetReacquireLocked(reason string) {
-	if n.h == nil || n.targetPeer.ID == "" {
-		return
-	}
-
-	targetID := n.targetPeer.ID.String()
-	if n.targetReacquireCancel != nil {
-		if n.targetReacquireTargetID == targetID {
-			fmt.Printf("[target-reacquire] 已在运行，跳过重复启动: target=%s reason=%s loopReason=%s attempts=%d\n",
-				targetID,
-				reason,
-				n.targetReacquireReason,
-				n.targetReacquireAttempts,
-			)
-			return
-		}
-		n.stopTargetReacquireLocked("target_changed")
-	}
-
-	ctx, cancel := context.WithCancel(n.ctx)
-	n.targetReacquireCtx = ctx
-	n.targetReacquireCancel = cancel
-	n.targetReacquireToken++
-	token := n.targetReacquireToken
-	n.targetReacquireTargetID = targetID
-	n.targetReacquireReason = reason
-	n.targetReacquireAttempts = 0
-	fmt.Printf("[target-reacquire] 启动 target 重获: token=%d target=%s reason=%s snapshot=%s\n",
-		token,
-		targetID,
+	n.stopTargetReacquireLocked("disabled")
+	fmt.Printf("[target-reacquire] 已停用自动 target 重获，reason=%s snapshot=%s\n",
 		reason,
 		n.connectionDebugSummaryLocked(),
 	)
-
-	go n.runTargetReacquireLoop(ctx, token, targetID, reason)
 }
 
 func (n *MobileNode) runTargetReacquireLoop(ctx context.Context, token uint64, targetID string, reason string) {
@@ -1382,25 +1371,25 @@ func (n *MobileNode) resetTargetOnlyLocked(relayInfo peer.AddrInfo, targetPeerID
 }
 
 // releaseRelayReservation 释放中继预留
-func (n *MobileNode) releaseRelayReservation() {
+func (n *MobileNode) releaseRelayReservation(trace string) {
 	// 先停止续订协程
 	n.stopRelayRenewal()
 	n.stopTargetReacquireLocked("release_relay_reservation")
 
 	if n.relayReserv != nil && n.h != nil {
-		fmt.Println("正在释放中继预留...")
+		logConnectTrace(trace, "正在释放中继预留...")
 
 		// libp2p circuit v2的预留会在连接关闭时自动释放
 		// 我们主要需要断开与中继的连接
 		if n.relayPeer.ID != "" {
 			if err := n.h.Network().ClosePeer(n.relayPeer.ID); err != nil {
-				fmt.Printf("断开中继连接时出错: %v\n", err)
+				logConnectTrace(trace, "断开中继连接时出错: %v", err)
 			} else {
-				fmt.Printf("已断开中继连接: %s\n", n.relayPeer.ID)
+				logConnectTrace(trace, "已断开中继连接: %s", n.relayPeer.ID)
 			}
 		}
 
-		fmt.Println("中继预留已清理")
+		logConnectTrace(trace, "中继预留已清理")
 		n.relayReserv = nil
 		n.relayPeer = peer.AddrInfo{}
 	}
@@ -1510,9 +1499,10 @@ func (n *MobileNode) DisconnectRelay() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	fmt.Println("断开中继连接（切换到 LAN 模式）...")
-	n.releaseRelayReservation()
-	fmt.Println("中继已断开，续订已停止")
+	trace := n.nextConnectTraceLocked()
+	logConnectTrace(trace, "断开中继连接（切换到 LAN 模式）...")
+	n.releaseRelayReservation(trace)
+	logConnectTrace(trace, "中继已断开，续订已停止")
 }
 
 // Stop stops the node and proxy.
@@ -1535,7 +1525,7 @@ func (n *MobileNode) Stop() {
 	}
 
 	// 2. 释放中继预留（在关闭主机之前）
-	n.releaseRelayReservation()
+	n.releaseRelayReservation("stop")
 
 	// 3. 关闭与目标节点的连接
 	if n.h != nil && n.targetPeer.ID != "" {
@@ -1567,14 +1557,14 @@ func (n *MobileNode) Stop() {
 
 // forceDisconnectPeer 彻底断开与指定节点的所有连接
 // 比 ClosePeer 更可靠：先清地址阻止自动重连，再逐条关闭连接，最后验证
-func (n *MobileNode) forceDisconnectPeer(peerID peer.ID) {
+func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
 	if n == nil || n.h == nil {
-		fmt.Printf("[forceDisconnectPeer] host unavailable, skip peer=%s\n", peerID)
+		logConnectTrace(trace, "forceDisconnectPeer: host unavailable, skip peer=%s", peerID)
 		return
 	}
 	netw := n.h.Network()
 	if netw == nil {
-		fmt.Printf("[forceDisconnectPeer] network unavailable, skip peer=%s\n", peerID)
+		logConnectTrace(trace, "forceDisconnectPeer: network unavailable, skip peer=%s", peerID)
 		return
 	}
 
@@ -1583,6 +1573,7 @@ func (n *MobileNode) forceDisconnectPeer(peerID peer.ID) {
 
 	// 2. 逐条关闭所有连接（比 ClosePeer 更可控）
 	conns := netw.ConnsToPeer(peerID)
+	logConnectTrace(trace, "forceDisconnectPeer: start peer=%s connectedness=%s conns=%d", peerID, connectednessToString(netw.Connectedness(peerID)), len(conns))
 	for _, conn := range conns {
 		conn.Close()
 	}
@@ -1590,13 +1581,13 @@ func (n *MobileNode) forceDisconnectPeer(peerID peer.ID) {
 	// 3. 验证：如果还有残留连接（竞态），再关一次
 	remaining := netw.ConnsToPeer(peerID)
 	if len(remaining) > 0 {
-		fmt.Printf("[forceDisconnectPeer] %s 残留连接 %d 条，二次清理\n", peerID, len(remaining))
+		logConnectTrace(trace, "forceDisconnectPeer: %s 残留连接 %d 条，二次清理", peerID, len(remaining))
 		for _, conn := range remaining {
 			conn.Close()
 		}
 	}
 
-	fmt.Printf("[forceDisconnectPeer] %s 清理完成 connectedness=%s conns=%d\n",
+	logConnectTrace(trace, "forceDisconnectPeer: %s 清理完成 connectedness=%s conns=%d",
 		peerID,
 		connectednessToString(netw.Connectedness(peerID)),
 		len(netw.ConnsToPeer(peerID)),
@@ -1630,23 +1621,28 @@ func parseRelayAddrInfo(relayAddr string) (peer.AddrInfo, error) {
 func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (bool, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	trace := n.nextConnectTraceLocked()
 
 	if n.h == nil {
+		logConnectTrace(trace, "开始失败: 节点未启动")
 		return false, fmt.Errorf("节点未启动，请先调用 StartHost")
 	}
 	netw := n.h.Network()
 	if netw == nil {
+		logConnectTrace(trace, "开始失败: libp2p network unavailable")
 		return false, fmt.Errorf("libp2p network unavailable")
 	}
 
 	// 解析中继地址
 	relayInfo, err := parseRelayAddrInfo(relayAddr)
 	if err != nil {
+		logConnectTrace(trace, "解析中继地址失败: %v", err)
 		return false, err
 	}
-	fmt.Printf("[doConnect] 开始 force=%v relay=%s nasPeerID=%s snapshot=%s\n", force, relayInfo.ID, nasPeerID, n.connectionDebugSummaryLocked())
+	logConnectTrace(trace, "开始: force=%v relay=%s nasPeerID=%s snapshot=%s", force, relayInfo.ID, nasPeerID, n.connectionDebugSummaryLocked())
 
 	// ======== 阶段 1：建立中继连接 ========
+	logConnectTrace(trace, "阶段1 建立中继连接")
 
 	if force {
 		// 强制模式：检查中继是否仍然健康
@@ -1656,39 +1652,44 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		reserveValid := n.relayReserv != nil && n.relayReserv.Expiration.After(time.Now())
 
 		if relayConnected && reserveValid {
-			fmt.Printf("[doConnect] 强制模式，但中继连接+预留仍有效（到期: %s），跳过中继重建\n",
+			logConnectTrace(trace, "强制模式，但中继连接+预留仍有效（到期: %s），跳过中继重建",
 				n.relayReserv.Expiration.Format("15:04:05"))
 		} else {
 			// 中继不健康，需要完全重建
-			fmt.Printf("[doConnect] 强制模式，中继需重建 (connected=%v, reserveValid=%v)\n", relayConnected, reserveValid)
-			n.forceDisconnectPeer(relayInfo.ID)
+			logConnectTrace(trace, "强制模式，中继需重建 (connected=%v, reserveValid=%v)", relayConnected, reserveValid)
+			n.forceDisconnectPeer(relayInfo.ID, trace)
 			n.clearPeerBackoff(relayInfo.ID)
 			n.relayReserv = nil // 旧预留无效
+			logConnectTrace(trace, "等待 relay 清理旧连接: %v", relayReconnectCooldown)
+			time.Sleep(relayReconnectCooldown)
 
-			fmt.Println("[doConnect] 重新连接中继...")
+			logConnectTrace(trace, "重新连接中继...")
 			if err := n.h.Connect(n.ctx, relayInfo); err != nil {
+				logConnectTrace(trace, "连接中继失败: %v", err)
 				return false, fmt.Errorf("连接中继失败: %v", err)
 			}
-			fmt.Println("[doConnect] 中继连接成功")
+			logConnectTrace(trace, "中继连接成功")
 		}
 	} else {
 		// 非强制模式：先检查中继是否还活着
 		connectedness := netw.Connectedness(relayInfo.ID)
 		if connectedness != network.Connected && connectedness != network.Limited {
 			// 中继已断开，需要重连
-			fmt.Printf("[doConnect] 中继已断开 (connectedness=%s)，重新连接...\n", connectednessToString(connectedness))
+			logConnectTrace(trace, "中继已断开 (connectedness=%s)，重新连接...", connectednessToString(connectedness))
 			n.clearPeerBackoff(relayInfo.ID)
 			n.relayReserv = nil
 			if err := n.h.Connect(n.ctx, relayInfo); err != nil {
+				logConnectTrace(trace, "连接中继失败: %v", err)
 				return false, fmt.Errorf("连接中继失败: %v", err)
 			}
-			fmt.Println("[doConnect] 中继重连成功")
+			logConnectTrace(trace, "中继重连成功")
 		} else {
-			fmt.Printf("[doConnect] 中继状态: %s\n", connectednessToString(connectedness))
+			logConnectTrace(trace, "中继状态: %s", connectednessToString(connectedness))
 		}
 	}
 
 	// ======== 阶段 2：验证中继可用性（Reserve 作为探测） ========
+	logConnectTrace(trace, "阶段2 验证中继可用性")
 
 	// Reserve 成功 = 中继连接真的通了（不只是状态机显示 Connected）
 	// 只在预留为空或已过期时才重新 Reserve（避免不必要的 Reserve 消耗速率配额）
@@ -1699,22 +1700,27 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		if rerr != nil {
 			// Reserve 失败说明中继连接实际不可用
 			// 尝试一次：断开中继重连后再 Reserve
-			fmt.Printf("[doConnect] Reserve 失败，尝试重连中继后再 Reserve: %v\n", rerr)
-			n.forceDisconnectPeer(relayInfo.ID)
+			logConnectTrace(trace, "Reserve 失败，尝试重连中继后再 Reserve: %v", rerr)
+			n.forceDisconnectPeer(relayInfo.ID, trace)
 			n.clearPeerBackoff(relayInfo.ID)
+			n.relayReserv = nil
+			logConnectTrace(trace, "Reserve 失败后等待 relay 清理旧连接: %v", relayReconnectCooldown)
+			time.Sleep(relayReconnectCooldown)
 			if err := n.h.Connect(n.ctx, relayInfo); err != nil {
+				logConnectTrace(trace, "重连中继失败: %v", err)
 				return false, fmt.Errorf("重连中继失败: %v", err)
 			}
 			// 重连后再尝试 Reserve
 			reservation, rerr = client.Reserve(n.ctx, n.h, relayInfo)
 			if rerr != nil {
+				logConnectTrace(trace, "中继预留失败: %v", rerr)
 				return false, fmt.Errorf("中继预留失败: %v", rerr)
 			}
 		}
-		fmt.Printf("[doConnect] Reserve 成功，到期: %v\n", reservation.Expiration.Format("2006-01-02 15:04:05"))
+		logConnectTrace(trace, "Reserve 成功，到期: %v", reservation.Expiration.Format("2006-01-02 15:04:05"))
 		n.relayReserv = reservation
 	} else {
-		fmt.Printf("[doConnect] 预留仍有效，到期: %v\n", n.relayReserv.Expiration.Format("2006-01-02 15:04:05"))
+		logConnectTrace(trace, "预留仍有效，到期: %v", n.relayReserv.Expiration.Format("2006-01-02 15:04:05"))
 	}
 
 	// 更新中继信息并启动续订
@@ -1723,32 +1729,35 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		n.startRelayRenewal()
 	}
 
-	fmt.Printf("[doConnect] 中继就绪 snapshot=%s\n", n.connectionDebugSummaryLocked())
+	logConnectTrace(trace, "中继就绪 snapshot=%s", n.connectionDebugSummaryLocked())
 
 	// ======== 阶段 3：连接目标 NAS ========
+	logConnectTrace(trace, "阶段3 连接目标 NAS")
 
 	if strings.TrimSpace(nasPeerID) == "" {
 		n.stopTargetReacquireLocked("no_target_peer")
-		fmt.Printf("[doConnect] 完成（无目标）snapshot=%s\n", n.connectionDebugSummaryLocked())
+		logConnectTrace(trace, "完成（无目标）snapshot=%s", n.connectionDebugSummaryLocked())
 		return true, nil
 	}
 
 	targetPeerID, err := peer.Decode(nasPeerID)
 	if err != nil {
+		logConnectTrace(trace, "解析NAS节点ID失败: %v", err)
 		return false, fmt.Errorf("解析NAS节点ID失败: %v", err)
 	}
 
 	targetAddrs, err := buildTargetRelayAddrs(relayInfo, targetPeerID)
 	if err != nil {
+		logConnectTrace(trace, "构造目标中继地址失败: %v", err)
 		return false, err
 	}
 
 	targetPeerAddrInfo := peer.AddrInfo{ID: targetPeerID, Addrs: targetAddrs}
-	fmt.Printf("[doConnect] 目标: %s, 候选地址: %d\n", targetPeerID, len(targetAddrs))
+	logConnectTrace(trace, "目标: %s, 候选地址: %d", targetPeerID, len(targetAddrs))
 
 	// 清理旧目标连接
 	if n.targetPeer.ID != "" {
-		n.forceDisconnectPeer(n.targetPeer.ID)
+		n.forceDisconnectPeer(n.targetPeer.ID, trace)
 	}
 	n.clearPeerBackoff(targetPeerID)
 
@@ -1762,17 +1771,17 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 	if err := n.h.Connect(connectCtx, targetPeerAddrInfo); err != nil {
 		connectCancel()
 		errStr := err.Error()
-		fmt.Printf("[doConnect] 目标预热失败 class=%s err=%v\n", classifyStreamError(err), err)
+		logConnectTrace(trace, "目标预热失败 class=%s err=%v snapshot=%s", classifyStreamError(err), err, n.connectionDebugSummaryLocked())
 
 		if strings.Contains(errStr, "NO_RESERVATION") {
 			// NAS 端在中继上没有预留，客户端无法解决，不启动后台重获
-			fmt.Println("[doConnect] NAS 端无预留 (NO_RESERVATION)，不启动后台重获")
+			logConnectTrace(trace, "NAS 端无预留 (NO_RESERVATION)，不启动后台重获")
 			return false, fmt.Errorf("NAS 节点未在中继注册 (NO_RESERVATION): %v", err)
 		}
 
 		if strings.Contains(errStr, "rate limit") {
 			// 中继限流，不启动后台重获（会加重限流）
-			fmt.Println("[doConnect] 中继限流 (rate limit)，不启动后台重获")
+			logConnectTrace(trace, "中继限流 (rate limit)，不启动后台重获")
 			return false, fmt.Errorf("中继服务器限流 (rate limit): %v", err)
 		}
 
@@ -1782,9 +1791,9 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 	}
 	connectCancel()
 
-	fmt.Println("[doConnect] 目标预热成功")
+	logConnectTrace(trace, "目标预热成功")
 	n.stopTargetReacquireLocked("target_prewarm_succeeded")
-	fmt.Printf("[doConnect] 完成 snapshot=%s\n", n.connectionDebugSummaryLocked())
+	logConnectTrace(trace, "完成 snapshot=%s", n.connectionDebugSummaryLocked())
 	return true, nil
 }
 
