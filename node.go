@@ -1377,6 +1377,37 @@ func (n *MobileNode) Stop() {
 	fmt.Println("节点已完全停止")
 }
 
+// DisconnectTarget 仅断开与当前 target 的底层连接，保持 host 和 relay 状态不变。
+func (n *MobileNode) DisconnectTarget() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logRecoveredPanic("DisconnectTarget", r)
+			err = fmt.Errorf("DisconnectTarget panic: %v", r)
+		}
+	}()
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.h == nil {
+		return nil
+	}
+	if n.targetPeer.ID == "" {
+		return nil
+	}
+
+	trace := n.nextConnectTraceLocked()
+	targetPeerID := n.targetPeer.ID
+	logConnectTrace(trace, "DisconnectTarget: 断开 target=%s", targetPeerID)
+
+	n.forceDisconnectPeer(targetPeerID, trace)
+	n.clearPeerBackoff(targetPeerID)
+	n.targetPeer = peer.AddrInfo{}
+
+	logConnectTrace(trace, "DisconnectTarget: 完成 target=%s", targetPeerID)
+	return nil
+}
+
 // forceDisconnectPeer 彻底断开与指定节点的所有连接
 // 比 ClosePeer 更可靠：先清地址阻止自动重连，再逐条关闭连接，最后验证
 func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
