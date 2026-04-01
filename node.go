@@ -258,6 +258,80 @@ type MobileNode struct {
 
 	// Go 侧连接事务流水号，用于串联一次 doConnect 的底层日志
 	connectSequence uint64
+
+	// 直连路径诊断状态。
+	// 用于区分当前公网直连是由 DCUtR 打洞建立，还是直接公网拨号建立。
+	lastHolePunchPeerID   string
+	lastHolePunchSuccess  bool
+	lastHolePunchAtUnix   int64
+	lastDirectDialPeerID  string
+	lastDirectDialSuccess bool
+	lastDirectDialAtUnix  int64
+}
+
+const directPathTraceTTL = 2 * time.Minute
+
+func (n *MobileNode) clearDirectPathTraceLocked() {
+	n.lastHolePunchPeerID = ""
+	n.lastHolePunchSuccess = false
+	n.lastHolePunchAtUnix = 0
+	n.lastDirectDialPeerID = ""
+	n.lastDirectDialSuccess = false
+	n.lastDirectDialAtUnix = 0
+}
+
+func (n *MobileNode) clearDirectPathTraceForPeerLocked(target peer.ID) {
+	if target == "" {
+		return
+	}
+	targetPeerID := target.String()
+	if n.lastHolePunchPeerID == targetPeerID {
+		n.lastHolePunchPeerID = ""
+		n.lastHolePunchSuccess = false
+		n.lastHolePunchAtUnix = 0
+	}
+	if n.lastDirectDialPeerID == targetPeerID {
+		n.lastDirectDialPeerID = ""
+		n.lastDirectDialSuccess = false
+		n.lastDirectDialAtUnix = 0
+	}
+}
+
+type mobileHolePunchTracer struct {
+	node *MobileNode
+}
+
+func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
+	if t == nil || t.node == nil || evt == nil {
+		return
+	}
+
+	t.node.mu.Lock()
+	defer t.node.mu.Unlock()
+
+	remotePeerID := ""
+	if evt.Remote != "" {
+		remotePeerID = evt.Remote.String()
+	}
+
+	switch evt.Type {
+	case holepunch.EndHolePunchEvtT:
+		hpEvt, ok := evt.Evt.(*holepunch.EndHolePunchEvt)
+		if !ok {
+			return
+		}
+		t.node.lastHolePunchPeerID = remotePeerID
+		t.node.lastHolePunchSuccess = hpEvt.Success
+		t.node.lastHolePunchAtUnix = evt.Timestamp
+	case holepunch.DirectDialEvtT:
+		directEvt, ok := evt.Evt.(*holepunch.DirectDialEvt)
+		if !ok {
+			return
+		}
+		t.node.lastDirectDialPeerID = remotePeerID
+		t.node.lastDirectDialSuccess = directEvt.Success
+		t.node.lastDirectDialAtUnix = evt.Timestamp
+	}
 }
 
 func (n *MobileNode) nextConnectTraceLocked() string {
@@ -345,6 +419,7 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		n.h.Close()
 		n.h = nil
 		// 重置目标节点信息
+		n.clearDirectPathTraceLocked()
 		n.targetPeer = peer.AddrInfo{}
 	}
 
@@ -411,7 +486,9 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		libp2p.Identity(privKey),
 		libp2p.ListenAddrStrings(listenAddrs...),
 		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{relayAddrInfo}),
-		libp2p.EnableHolePunching(),
+		libp2p.EnableHolePunching(
+			holepunch.WithTracer(&mobileHolePunchTracer{node: n}),
+		),
 		libp2p.EnableAutoNATv2(),
 		libp2p.ForceReachabilityPrivate(),
 		libp2p.AddrsFactory(func(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
@@ -676,9 +753,10 @@ func (n *MobileNode) RefreshListenAddrs() (err error) {
 
 // ConnectionInfo 连接信息结构体（gomobile 兼容）
 type ConnectionInfo struct {
-	// 连接类型: "disconnected", "relay", "direct_lan", "direct_holepunch"
+	// 连接类型: "disconnected", "relay", "direct_lan", "direct_holepunch", "direct_public"
 	Type              string
 	PrimaryPath       string
+	DirectPathSource  string
 	AvailablePathMask int
 	ProxyRunning      bool
 	// 远端地址（用于判断连接类型）
@@ -690,14 +768,18 @@ type ConnectionInfo struct {
 	// 连接状态: "Connected", "Limited", "NotConnected"
 	Connectedness string
 	// 诊断字段
-	RelayPeerID         string
-	RelayConnectedness  string
-	RelayAddrCount      int
-	TargetPeerID        string
-	TargetConnectedness string
-	TargetAddrCount     int
-	TargetConnCount     int
-	DebugSummary        string
+	RelayPeerID           string
+	RelayConnectedness    string
+	RelayAddrCount        int
+	TargetPeerID          string
+	TargetConnectedness   string
+	TargetAddrCount       int
+	TargetConnCount       int
+	LastHolePunchSuccess  bool
+	LastHolePunchAtUnix   int64
+	LastDirectDialSuccess bool
+	LastDirectDialAtUnix  int64
+	DebugSummary          string
 }
 
 func connectednessToString(c network.Connectedness) string {
@@ -751,7 +833,7 @@ func (n *MobileNode) connectionDebugSummaryLocked() string {
 	}
 
 	return fmt.Sprintf(
-		"relayPeer=%s relayConn=%s relayAddrCount=%d targetPeer=%s targetConn=%s targetAddrCount=%d targetConnCount=%d",
+		"relayPeer=%s relayConn=%s relayAddrCount=%d targetPeer=%s targetConn=%s targetAddrCount=%d targetConnCount=%d hpPeer=%s hpSuccess=%t directDialPeer=%s directDialSuccess=%t",
 		relayPeerID,
 		relayConnectedness,
 		relayAddrCount,
@@ -759,7 +841,40 @@ func (n *MobileNode) connectionDebugSummaryLocked() string {
 		targetConnectedness,
 		targetAddrCount,
 		targetConnCount,
+		n.lastHolePunchPeerID,
+		n.lastHolePunchSuccess,
+		n.lastDirectDialPeerID,
+		n.lastDirectDialSuccess,
 	)
+}
+
+func isRecentTrace(tsUnix int64) bool {
+	if tsUnix <= 0 {
+		return false
+	}
+	ts := time.Unix(0, tsUnix)
+	return time.Since(ts) <= directPathTraceTTL
+}
+
+func (n *MobileNode) resolveDirectPathSourceLocked(target peer.ID) string {
+	if target == "" {
+		return "unknown"
+	}
+
+	targetPeerID := target.String()
+	if n.lastHolePunchSuccess &&
+		n.lastHolePunchPeerID == targetPeerID &&
+		isRecentTrace(n.lastHolePunchAtUnix) {
+		return "holepunch"
+	}
+
+	if n.lastDirectDialSuccess &&
+		n.lastDirectDialPeerID == targetPeerID &&
+		isRecentTrace(n.lastDirectDialAtUnix) {
+		return "direct_dial"
+	}
+
+	return "unknown"
 }
 
 func (n *MobileNode) logConnectionSnapshot(prefix string) {
@@ -777,6 +892,7 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 			info = &ConnectionInfo{
 				Type:                "disconnected",
 				PrimaryPath:         "disconnected",
+				DirectPathSource:    "unknown",
 				Connectedness:       "NotConnected",
 				RelayConnectedness:  "NotConnected",
 				TargetConnectedness: "NotConnected",
@@ -790,6 +906,7 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 	info = &ConnectionInfo{
 		Type:                "disconnected",
 		PrimaryPath:         "disconnected",
+		DirectPathSource:    "unknown",
 		AvailablePathMask:   0,
 		ProxyRunning:        n.proxySrv != nil,
 		RemoteAddr:          "",
@@ -819,6 +936,10 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 	info.TargetPeerID = n.targetPeer.ID.String()
 	info.TargetConnectedness = connectednessToString(n.h.Network().Connectedness(n.targetPeer.ID))
 	info.TargetAddrCount = len(n.h.Peerstore().Addrs(n.targetPeer.ID))
+	info.LastHolePunchSuccess = n.lastHolePunchSuccess && n.lastHolePunchPeerID == info.TargetPeerID
+	info.LastHolePunchAtUnix = n.lastHolePunchAtUnix
+	info.LastDirectDialSuccess = n.lastDirectDialSuccess && n.lastDirectDialPeerID == info.TargetPeerID
+	info.LastDirectDialAtUnix = n.lastDirectDialAtUnix
 
 	// 获取连接状态
 	connectedness := n.h.Network().Connectedness(n.targetPeer.ID)
@@ -836,7 +957,7 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 		return info
 	}
 
-	// 分析连接类型（优先级：内网直连 > 打洞直连 > 中继）
+	// 分析连接类型（优先级：内网直连 > 公网直连 > 中继）
 	// 可能同时存在多个连接（如中继 + 直连），需要找到最优的
 	var relayAddr, lanAddr, directAddr string
 
@@ -871,7 +992,12 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 		info.RemoteAddr = lanAddr
 		info.IsLan = true
 	case directAddr != "":
-		info.Type = "direct_holepunch"
+		info.DirectPathSource = n.resolveDirectPathSourceLocked(n.targetPeer.ID)
+		if info.DirectPathSource == "holepunch" {
+			info.Type = "direct_holepunch"
+		} else {
+			info.Type = "direct_public"
+		}
 		info.RemoteAddr = directAddr
 	case relayAddr != "":
 		info.Type = "relay"
@@ -1167,12 +1293,14 @@ func (n *MobileNode) resetTargetOnlyLocked(relayInfo peer.AddrInfo, targetPeerID
 		if err := n.h.Network().ClosePeer(n.targetPeer.ID); err != nil {
 			fmt.Printf("[doConnect] Phase A 关闭旧 target 连接警告: %v\n", err)
 		}
+		n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
 		n.h.Peerstore().ClearAddrs(n.targetPeer.ID)
 	}
 
 	if err := n.h.Network().ClosePeer(targetPeerAddrInfo.ID); err != nil {
 		fmt.Printf("[doConnect] Phase A 关闭当前 target 连接警告: %v\n", err)
 	}
+	n.clearDirectPathTraceForPeerLocked(targetPeerAddrInfo.ID)
 	n.clearPeerBackoff(targetPeerID)
 	n.h.Peerstore().ClearAddrs(targetPeerAddrInfo.ID)
 	n.h.Peerstore().AddAddrs(targetPeerAddrInfo.ID, targetPeerAddrInfo.Addrs, peerstore.PermanentAddrTTL)
@@ -1324,6 +1452,7 @@ func (n *MobileNode) DisconnectRelay() {
 	trace := n.nextConnectTraceLocked()
 	logConnectTrace(trace, "断开中继连接（切换到 LAN 模式）...")
 	n.releaseRelayReservation(trace)
+	n.clearDirectPathTraceLocked()
 	logConnectTrace(trace, "中继已断开，续订已停止")
 }
 
@@ -1372,6 +1501,7 @@ func (n *MobileNode) Stop() {
 	}
 
 	// 6. 重置所有状态
+	n.clearDirectPathTraceLocked()
 	n.targetPeer = peer.AddrInfo{}
 
 	fmt.Println("节点已完全停止")
@@ -1402,6 +1532,7 @@ func (n *MobileNode) DisconnectTarget() (err error) {
 
 	n.forceDisconnectPeer(targetPeerID, trace)
 	n.clearPeerBackoff(targetPeerID)
+	n.clearDirectPathTraceForPeerLocked(targetPeerID)
 	n.targetPeer = peer.AddrInfo{}
 
 	logConnectTrace(trace, "DisconnectTarget: 完成 target=%s", targetPeerID)
@@ -1547,40 +1678,40 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 	// Reserve 成功 = 中继连接真的通了（不只是状态机显示 Connected）
 	// 只在预留为空或已过期时才重新 Reserve（避免不必要的 Reserve 消耗速率配额）
 	// 注意：阶段1 中，中继重建时已将 relayReserv 设为 nil，所以这里会自动触发
-	needReserve := n.relayReserv == nil || n.relayReserv.Expiration.Before(time.Now())
-	if needReserve {
-		reservation, rerr := client.Reserve(n.ctx, n.h, relayInfo)
-		if rerr != nil {
-			// Reserve 失败说明中继连接实际不可用
-			// 尝试一次：断开中继重连后再 Reserve
-			logConnectTrace(trace, "Reserve 失败，尝试重连中继后再 Reserve: %v", rerr)
-			n.forceDisconnectPeer(relayInfo.ID, trace)
-			n.clearPeerBackoff(relayInfo.ID)
-			n.relayReserv = nil
-			logConnectTrace(trace, "Reserve 失败后等待 relay 清理旧连接: %v", relayReconnectCooldown)
-			time.Sleep(relayReconnectCooldown)
-			if err := n.h.Connect(n.ctx, relayInfo); err != nil {
-				logConnectTrace(trace, "重连中继失败: %v", err)
-				return false, fmt.Errorf("重连中继失败: %v", err)
-			}
-			// 重连后再尝试 Reserve
-			reservation, rerr = client.Reserve(n.ctx, n.h, relayInfo)
-			if rerr != nil {
-				logConnectTrace(trace, "中继预留失败: %v", rerr)
-				return false, fmt.Errorf("中继预留失败: %v", rerr)
-			}
-		}
-		logConnectTrace(trace, "Reserve 成功，到期: %v", reservation.Expiration.Format("2006-01-02 15:04:05"))
-		n.relayReserv = reservation
-	} else {
-		logConnectTrace(trace, "预留仍有效，到期: %v", n.relayReserv.Expiration.Format("2006-01-02 15:04:05"))
-	}
+	// needReserve := n.relayReserv == nil || n.relayReserv.Expiration.Before(time.Now())
+	// if needReserve {
+	// 	reservation, rerr := client.Reserve(n.ctx, n.h, relayInfo)
+	// 	if rerr != nil {
+	// 		// Reserve 失败说明中继连接实际不可用
+	// 		// 尝试一次：断开中继重连后再 Reserve
+	// 		logConnectTrace(trace, "Reserve 失败，尝试重连中继后再 Reserve: %v", rerr)
+	// 		n.forceDisconnectPeer(relayInfo.ID, trace)
+	// 		n.clearPeerBackoff(relayInfo.ID)
+	// 		n.relayReserv = nil
+	// 		logConnectTrace(trace, "Reserve 失败后等待 relay 清理旧连接: %v", relayReconnectCooldown)
+	// 		time.Sleep(relayReconnectCooldown)
+	// 		if err := n.h.Connect(n.ctx, relayInfo); err != nil {
+	// 			logConnectTrace(trace, "重连中继失败: %v", err)
+	// 			return false, fmt.Errorf("重连中继失败: %v", err)
+	// 		}
+	// 		// 重连后再尝试 Reserve
+	// 		reservation, rerr = client.Reserve(n.ctx, n.h, relayInfo)
+	// 		if rerr != nil {
+	// 			logConnectTrace(trace, "中继预留失败: %v", rerr)
+	// 			return false, fmt.Errorf("中继预留失败: %v", rerr)
+	// 		}
+	// 	}
+	// 	logConnectTrace(trace, "Reserve 成功，到期: %v", reservation.Expiration.Format("2006-01-02 15:04:05"))
+	// 	n.relayReserv = reservation
+	// } else {
+	// 	logConnectTrace(trace, "预留仍有效，到期: %v", n.relayReserv.Expiration.Format("2006-01-02 15:04:05"))
+	// }
 
 	// 更新中继信息并启动续订
-	n.relayPeer = relayInfo
-	if n.relayReserv != nil {
-		n.startRelayRenewal()
-	}
+	// n.relayPeer = relayInfo
+	// if n.relayReserv != nil {
+	// 	n.startRelayRenewal()
+	// }
 
 	logConnectTrace(trace, "中继就绪 snapshot=%s", n.connectionDebugSummaryLocked())
 
@@ -1609,8 +1740,12 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 
 	// 清理旧目标连接
 	if n.targetPeer.ID != "" {
+		if n.targetPeer.ID != targetPeerID {
+			n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
+		}
 		n.forceDisconnectPeer(n.targetPeer.ID, trace)
 	}
+	n.clearDirectPathTraceForPeerLocked(targetPeerID)
 	n.clearPeerBackoff(targetPeerID)
 
 	// 写入目标地址到 peerstore
