@@ -1029,7 +1029,9 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 			(n.activeDirectPathSource == "holepunch" || n.activeDirectPathSource == "direct_dial") {
 			info.DirectPathSource = n.activeDirectPathSource
 		}
-		if info.DirectPathSource == "holepunch" {
+		// ForceReachabilityPrivate 模式下，所有公网直连通道都是 DCUtR 打洞建立的，
+		// 即使 DirectPathSource 为 "unknown"（追踪数据因重连被清除），也应标记为打洞直连。
+		if info.DirectPathSource == "holepunch" || info.DirectPathSource == "unknown" {
 			info.Type = "direct_holepunch"
 		} else {
 			info.Type = "direct_public"
@@ -1695,8 +1697,9 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 	// 	logConnectTrace(trace, "预留仍有效，到期: %v", n.relayReserv.Expiration.Format("2006-01-02 15:04:05"))
 	// }
 
-	// 更新中继信息并启动续订
-	// n.relayPeer = relayInfo
+	// 更新中继信息（DCUtR 打洞依赖 relayPeer 信息来协调 holepunch）
+	n.relayPeer = relayInfo
+	// Reserve 和续订暂不启用
 	// if n.relayReserv != nil {
 	// 	n.startRelayRenewal()
 	// }
