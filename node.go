@@ -2060,7 +2060,7 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		n.clearPeerBackoff(relayInfo.ID)
 		n.relayReserv = nil // 网络变化后旧 reservation 一律作废
 
-		time.Sleep(relayReconnectCooldown)
+		// time.Sleep(relayReconnectCooldown)
 
 		logConnectTrace(trace, "重新连接中继...")
 		if err := n.h.Connect(n.ctx, relayInfo); err != nil {
