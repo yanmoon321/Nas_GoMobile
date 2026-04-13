@@ -29,6 +29,7 @@ import (
 	"github.com/wlynxg/anet"
 
 	_ "github.com/libp2p/go-libp2p/p2p/host/autonat/pb"
+	basichost "github.com/libp2p/go-libp2p/p2p/host/basic"
 	_ "github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoreds/pb"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	autonatv2 "github.com/libp2p/go-libp2p/p2p/protocol/autonatv2"
@@ -62,6 +63,8 @@ var logger = log.Logger("nasapp")
 const relayReconnectCooldown = 3 * time.Second
 const peerDisconnectTimeout = 5 * time.Second
 const peerDisconnectPollInterval = 100 * time.Millisecond
+const quicListenerRestoreAttempts = 3
+const quicListenerRestoreRetryDelay = 300 * time.Millisecond
 
 // ============================================================================
 // 公网地址探测结果（全局变量）
@@ -451,12 +454,8 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 		if !ok {
 			return
 		}
-		directPathLogf(
-			"holepunch_protocol_error remotePeer=%s err=%s peerstore=%s",
-			remotePeerID,
-			protocolEvt.Error,
-			formatMultiaddrs(t.node.h.Peerstore().Addrs(evt.Remote)),
-		)
+		// 这类协议错误先不输出 Go 侧包装日志，避免和 libp2p 原生日志重复。
+		_ = protocolEvt
 	}
 }
 
@@ -966,10 +965,12 @@ func (n *MobileNode) RefreshListenAddrs() (err error) {
 	}
 	listenerState := getListenerTransportState(currentAddrs, n.h, n.tcpPort, n.udpPort)
 	fmt.Printf("[RefreshListenAddrs] 当前监听快照: %s\n", listenerState.DebugString())
+	n.logLocalAddrDiagnosticsLocked("refresh_listen_addrs", "before_listener_soft_reset")
 
 	if err := n.refreshConcreteLANListenersLocked("refresh_listen_addrs", beforeLANIP, localIP); err != nil {
 		fmt.Printf("[RefreshListenAddrs] listener soft reset 失败: %v\n", err)
 	}
+	n.logLocalAddrDiagnosticsLocked("refresh_listen_addrs", "after_listener_soft_reset")
 
 	// 清理网络切换前的地址与拨号状态，让下一轮重连基于新网络重新学习。
 	if n.targetPeer.ID != "" {
@@ -1001,6 +1002,7 @@ func (n *MobileNode) RefreshListenAddrs() (err error) {
 	fmt.Printf("[RefreshListenAddrs] 新增的本地广播地址: %v\n", addedLocal)
 	fmt.Printf("[RefreshListenAddrs] 被清理的旧本地广播地址: %v\n", removedLocal)
 	fmt.Printf("[RefreshListenAddrs] 刷新后完整广播地址: %s\n", formatMultiaddrs(afterAdvertised))
+	n.logLocalAddrDiagnosticsLocked("refresh_listen_addrs", "after_refresh_complete")
 
 	return nil
 }
@@ -1053,6 +1055,19 @@ func (n *MobileNode) connectionDebugSummaryLocked() string {
 	}
 
 	hostAddrs := formatMultiaddrs(n.h.Addrs())
+	listenAddrs := formatMultiaddrs(n.h.Network().ListenAddresses())
+	listenerState := getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort).DebugString()
+	allAddrs := "[]"
+	reachableAddrs := "[]"
+	unreachableAddrs := "[]"
+	unknownAddrs := "[]"
+	if bh, ok := n.h.(*basichost.BasicHost); ok {
+		allAddrs = formatMultiaddrs(bh.AllAddrs())
+		reachable, unreachable, unknown := bh.ConfirmedAddrs()
+		reachableAddrs = formatMultiaddrs(reachable)
+		unreachableAddrs = formatMultiaddrs(unreachable)
+		unknownAddrs = formatMultiaddrs(unknown)
+	}
 	relayPeerID := ""
 	relayConnectedness := "NotConnected"
 	relayAddrCount := 0
@@ -1088,8 +1103,14 @@ func (n *MobileNode) connectionDebugSummaryLocked() string {
 	}
 
 	return fmt.Sprintf(
-		"hostAddrs=%s relayPeer=%s relayConn=%s relayAddrCount=%d relayAddrs=%s relayConns=%s targetPeer=%s targetConn=%s targetAddrCount=%d targetAddrs=%s targetConnCount=%d targetConns=%s hpPeer=%s hpSuccess=%t directDialPeer=%s directDialSuccess=%t",
+		"hostAddrs=%s allAddrs=%s listenAddrs=%s listenerState=%s confirmedReachable=%s confirmedUnreachable=%s confirmedUnknown=%s relayPeer=%s relayConn=%s relayAddrCount=%d relayAddrs=%s relayConns=%s targetPeer=%s targetConn=%s targetAddrCount=%d targetAddrs=%s targetConnCount=%d targetConns=%s hpPeer=%s hpSuccess=%t directDialPeer=%s directDialSuccess=%t",
 		hostAddrs,
+		allAddrs,
+		listenAddrs,
+		listenerState,
+		reachableAddrs,
+		unreachableAddrs,
+		unknownAddrs,
 		relayPeerID,
 		relayConnectedness,
 		relayAddrCount,
@@ -1123,6 +1144,45 @@ func formatConnRemotes(conns []network.Conn) string {
 		return "[]"
 	}
 	return "[" + strings.Join(remotes, ", ") + "]"
+}
+
+func (n *MobileNode) logLocalAddrDiagnosticsLocked(trace string, stage string) {
+	if n == nil || n.h == nil || n.h.Network() == nil {
+		logConnectTrace(trace, "local addr diag[%s]: host unavailable", stage)
+		return
+	}
+
+	hostAddrs := multiaddr.Unique(n.h.Addrs())
+	listenAddrs := multiaddr.Unique(n.h.Network().ListenAddresses())
+	listenerState := getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort)
+
+	allAddrs := []multiaddr.Multiaddr(nil)
+	reachable := []multiaddr.Multiaddr(nil)
+	unreachable := []multiaddr.Multiaddr(nil)
+	unknown := []multiaddr.Multiaddr(nil)
+	if bh, ok := n.h.(*basichost.BasicHost); ok {
+		allAddrs = multiaddr.Unique(bh.AllAddrs())
+		reachable, unreachable, unknown = bh.ConfirmedAddrs()
+		reachable = multiaddr.Unique(reachable)
+		unreachable = multiaddr.Unique(unreachable)
+		unknown = multiaddr.Unique(unknown)
+	}
+
+	addedVsHost, missingVsHost := diffMultiaddrs(allAddrs, hostAddrs)
+	logConnectTrace(
+		trace,
+		"local addr diag[%s]: listenerState=%s listenAddrs=%s hostAddrs=%s allAddrs=%s allMinusHost=%s hostMinusAll=%s confirmedReachable=%s confirmedUnreachable=%s confirmedUnknown=%s",
+		stage,
+		listenerState.DebugString(),
+		formatMultiaddrs(listenAddrs),
+		formatMultiaddrs(hostAddrs),
+		formatMultiaddrs(allAddrs),
+		formatMultiaddrs(addedVsHost),
+		formatMultiaddrs(missingVsHost),
+		formatMultiaddrs(reachable),
+		formatMultiaddrs(unreachable),
+		formatMultiaddrs(unknown),
+	)
 }
 
 func formatMultiaddrs(addrs []multiaddr.Multiaddr) string {
@@ -1923,6 +1983,7 @@ func (n *MobileNode) connectTargetViaRelayLocked(trace string, relayInfo peer.Ad
 
 	logConnectTrace(trace, "目标预热成功后的 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
 	logConnectTrace(trace, "目标预热成功")
+	n.logLocalAddrDiagnosticsLocked(trace, "target_prewarm_success")
 	return nil
 }
 
@@ -1972,6 +2033,7 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		return false, err
 	}
 	logConnectTrace(trace, "开始: force=%v relay=%s nasPeerID=%s snapshot=%s", force, relayInfo.ID, nasPeerID, n.connectionDebugSummaryLocked())
+	n.logLocalAddrDiagnosticsLocked(trace, "do_connect_start")
 
 	// ======== 阶段 1：建立中继连接 ========
 	logConnectTrace(trace, "阶段1 建立中继连接")
@@ -2067,11 +2129,13 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 	// }
 
 	logConnectTrace(trace, "中继就绪 snapshot=%s", n.connectionDebugSummaryLocked())
+	n.logLocalAddrDiagnosticsLocked(trace, "relay_ready")
 
 	// ======== 阶段 3：连接目标 NAS ========
 	logConnectTrace(trace, "阶段3 连接目标 NAS")
 
 	if strings.TrimSpace(nasPeerID) == "" {
+		n.logLocalAddrDiagnosticsLocked(trace, "do_connect_complete_no_target")
 		logConnectTrace(trace, "完成（无目标）snapshot=%s", n.connectionDebugSummaryLocked())
 		return true, nil
 	}
@@ -2086,6 +2150,7 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		return false, err
 	}
 
+	n.logLocalAddrDiagnosticsLocked(trace, "do_connect_complete")
 	logConnectTrace(trace, "完成 snapshot=%s", n.connectionDebugSummaryLocked())
 	n.emitPathEventAsync("connect_complete", 100*time.Millisecond)
 	return true, nil
@@ -2595,22 +2660,29 @@ func shouldRefreshConcreteLANListenerAddr(addr multiaddr.Multiaddr, tcpPort int,
 
 func buildConcreteLANListenerAddrs(localIP string, tcpPort int, udpPort int) []multiaddr.Multiaddr {
 	localIP = parseIPv4String(localIP)
-	if localIP == "" {
-		return nil
-	}
 
-	addrs := make([]multiaddr.Multiaddr, 0, 2)
+	addrs := make([]multiaddr.Multiaddr, 0, 4)
 	if tcpPort > 0 {
-		if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/tcp/%d", localIP, tcpPort)); err == nil {
+		if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", tcpPort)); err == nil {
 			addrs = append(addrs, addr)
+		}
+		if localIP != "" {
+			if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/tcp/%d", localIP, tcpPort)); err == nil {
+				addrs = append(addrs, addr)
+			}
 		}
 	}
 	if udpPort > 0 {
-		if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", localIP, udpPort)); err == nil {
+		if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/0.0.0.0/udp/%d/quic-v1", udpPort)); err == nil {
 			addrs = append(addrs, addr)
 		}
+		if localIP != "" {
+			if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", localIP, udpPort)); err == nil {
+				addrs = append(addrs, addr)
+			}
+		}
 	}
-	return addrs
+	return multiaddr.Unique(addrs)
 }
 
 func filterConcreteLANListenerAddrs(addrs []multiaddr.Multiaddr, tcpPort int, udpPort int) []multiaddr.Multiaddr {
@@ -2619,11 +2691,112 @@ func filterConcreteLANListenerAddrs(addrs []multiaddr.Multiaddr, tcpPort int, ud
 	}
 	result := make([]multiaddr.Multiaddr, 0, len(addrs))
 	for _, addr := range addrs {
-		if shouldRefreshConcreteLANListenerAddr(addr, tcpPort, udpPort) {
+		if shouldReplaceLocalListenerAddr(addr, tcpPort, udpPort) {
 			result = append(result, addr)
 		}
 	}
 	return multiaddr.Unique(result)
+}
+
+func isQUICListenerAddr(addr multiaddr.Multiaddr) bool {
+	if addr == nil {
+		return false
+	}
+	if !strings.Contains(addr.String(), "/quic-v1") {
+		return false
+	}
+	_, err := addr.ValueForProtocol(multiaddr.P_UDP)
+	return err == nil
+}
+
+func splitListenerAddrsByTransport(addrs []multiaddr.Multiaddr) (tcpAddrs []multiaddr.Multiaddr, quicAddrs []multiaddr.Multiaddr) {
+	for _, addr := range addrs {
+		if addr == nil {
+			continue
+		}
+		if isQUICListenerAddr(addr) {
+			quicAddrs = append(quicAddrs, addr)
+			continue
+		}
+		if _, err := addr.ValueForProtocol(multiaddr.P_TCP); err == nil {
+			tcpAddrs = append(tcpAddrs, addr)
+		}
+	}
+	return multiaddr.Unique(tcpAddrs), multiaddr.Unique(quicAddrs)
+}
+
+func (n *MobileNode) listenOnAddrsLocked(trace string, stage string, addrs []multiaddr.Multiaddr) {
+	if n == nil || n.h == nil || n.h.Network() == nil || len(addrs) == 0 {
+		return
+	}
+	for _, addr := range addrs {
+		if addr == nil {
+			continue
+		}
+		if err := n.h.Network().Listen(addr); err != nil {
+			logConnectTrace(trace, "%s: Listen 失败 addr=%s err=%v", stage, addr, err)
+			continue
+		}
+		logConnectTrace(trace, "%s: Listen 成功 addr=%s", stage, addr)
+	}
+}
+
+func (n *MobileNode) repairMissingQUICBaselineLocked(trace string, desiredLocal []multiaddr.Multiaddr) {
+	if n == nil || n.h == nil || n.h.Network() == nil || len(desiredLocal) == 0 {
+		return
+	}
+
+	currentState := getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort)
+	if currentState.HasQUIC() {
+		return
+	}
+
+	logConnectTrace(
+		trace,
+		"listener repair quic baseline: trigger currentState=%s desired=%s listenAddrs=%s",
+		currentState.DebugString(),
+		formatMultiaddrs(desiredLocal),
+		formatMultiaddrs(n.h.Network().ListenAddresses()),
+	)
+
+	if sw, ok := n.h.Network().(*swarm.Swarm); ok {
+		visibleLocal := filterConcreteLANListenerAddrs(n.h.Network().ListenAddresses(), n.tcpPort, n.udpPort)
+		if len(visibleLocal) > 0 {
+			logConnectTrace(trace, "listener repair quic baseline: closing visible local listeners=%s", formatMultiaddrs(visibleLocal))
+			sw.ListenClose(visibleLocal...)
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+
+	for attempt := 1; attempt <= quicListenerRestoreAttempts; attempt++ {
+		currentState = getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort)
+		if currentState.HasQUIC() {
+			break
+		}
+		if attempt > 1 {
+			time.Sleep(quicListenerRestoreRetryDelay)
+		}
+		logConnectTrace(
+			trace,
+			"listener repair quic baseline: attempt=%d/%d currentState=%s desired=%s",
+			attempt,
+			quicListenerRestoreAttempts,
+			currentState.DebugString(),
+			formatMultiaddrs(desiredLocal),
+		)
+		if err := n.h.Network().Listen(desiredLocal...); err != nil {
+			logConnectTrace(trace, "listener repair quic baseline: batch Listen 失败 desired=%s err=%v", formatMultiaddrs(desiredLocal), err)
+		} else {
+			logConnectTrace(trace, "listener repair quic baseline: batch Listen 成功 desired=%s", formatMultiaddrs(desiredLocal))
+		}
+	}
+
+	logConnectTrace(
+		trace,
+		"listener repair quic baseline: done state=%s listenAddrs=%s",
+		getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort).DebugString(),
+		formatMultiaddrs(n.h.Network().ListenAddresses()),
+	)
 }
 
 func diffMultiaddrs(current []multiaddr.Multiaddr, previous []multiaddr.Multiaddr) (added []multiaddr.Multiaddr, removed []multiaddr.Multiaddr) {
@@ -2668,15 +2841,18 @@ func (n *MobileNode) refreshConcreteLANListenersLocked(trace string, oldLANIP st
 	currentConcrete := filterConcreteLANListenerAddrs(current, n.tcpPort, n.udpPort)
 	desiredConcrete := buildConcreteLANListenerAddrs(newLANIP, n.tcpPort, n.udpPort)
 	toAdd, toRemove := diffMultiaddrs(desiredConcrete, currentConcrete)
+	beforeState := getListenerTransportState(current, n.h, n.tcpPort, n.udpPort)
+	desiredTCP, desiredQUIC := splitListenerAddrsByTransport(desiredConcrete)
 
 	logConnectTrace(trace,
-		"listener soft reset: oldLAN=%s newLAN=%s current=%s desired=%s add=%s remove=%s",
+		"listener soft reset: oldLAN=%s newLAN=%s current=%s desired=%s add=%s remove=%s beforeState=%s",
 		oldLANIP,
 		newLANIP,
 		formatMultiaddrs(currentConcrete),
 		formatMultiaddrs(desiredConcrete),
 		formatMultiaddrs(toAdd),
 		formatMultiaddrs(toRemove),
+		beforeState.DebugString(),
 	)
 
 	if sw, ok := n.h.Network().(*swarm.Swarm); ok {
@@ -2685,14 +2861,54 @@ func (n *MobileNode) refreshConcreteLANListenersLocked(trace string, oldLANIP st
 		}
 	}
 
-	if len(toAdd) > 0 {
-		if err := n.h.Network().Listen(toAdd...); err != nil {
-			logConnectTrace(trace, "listener soft reset: Listen 失败 add=%s err=%v", formatMultiaddrs(toAdd), err)
-			return err
-		}
+	afterClose := n.h.Network().ListenAddresses()
+	afterCloseConcrete := filterConcreteLANListenerAddrs(afterClose, n.tcpPort, n.udpPort)
+	currentTCP, currentQUIC := splitListenerAddrsByTransport(afterCloseConcrete)
+	missingTCP, _ := diffMultiaddrs(desiredTCP, currentTCP)
+	if len(missingTCP) > 0 {
+		n.listenOnAddrsLocked(trace, "listener ensure tcp", missingTCP)
 	}
 
-	logConnectTrace(trace, "listener soft reset: after=%s", formatMultiaddrs(n.h.Network().ListenAddresses()))
+	for attempt := 1; attempt <= quicListenerRestoreAttempts; attempt++ {
+		currentState := getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort)
+		if currentState.HasQUIC() || len(desiredQUIC) == 0 {
+			break
+		}
+		if attempt > 1 {
+			time.Sleep(quicListenerRestoreRetryDelay)
+		}
+		currentLocal := filterConcreteLANListenerAddrs(n.h.Network().ListenAddresses(), n.tcpPort, n.udpPort)
+		_, currentQUIC = splitListenerAddrsByTransport(currentLocal)
+		missingQUIC, _ := diffMultiaddrs(desiredQUIC, currentQUIC)
+		if len(missingQUIC) == 0 {
+			missingQUIC = desiredQUIC
+		}
+		logConnectTrace(
+			trace,
+			"listener ensure quic: attempt=%d/%d currentState=%s missing=%s",
+			attempt,
+			quicListenerRestoreAttempts,
+			currentState.DebugString(),
+			formatMultiaddrs(missingQUIC),
+		)
+		n.listenOnAddrsLocked(trace, "listener ensure quic", missingQUIC)
+	}
+
+	afterAddrs := n.h.Network().ListenAddresses()
+	afterState := getListenerTransportState(afterAddrs, n.h, n.tcpPort, n.udpPort)
+	if !afterState.HasQUIC() && len(desiredQUIC) > 0 {
+		logConnectTrace(
+			trace,
+			"listener soft reset: QUIC 未恢复 desired=%s after=%s afterState=%s",
+			formatMultiaddrs(desiredQUIC),
+			formatMultiaddrs(afterAddrs),
+			afterState.DebugString(),
+		)
+		n.repairMissingQUICBaselineLocked(trace, desiredConcrete)
+		afterAddrs = n.h.Network().ListenAddresses()
+		afterState = getListenerTransportState(afterAddrs, n.h, n.tcpPort, n.udpPort)
+	}
+	logConnectTrace(trace, "listener soft reset: after=%s afterState=%s", formatMultiaddrs(afterAddrs), afterState.DebugString())
 	return nil
 }
 
