@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +60,8 @@ func init() {
 var logger = log.Logger("nasapp")
 
 const relayReconnectCooldown = 3 * time.Second
+const peerDisconnectTimeout = 5 * time.Second
+const peerDisconnectPollInterval = 100 * time.Millisecond
 
 // ============================================================================
 // 公网地址探测结果（全局变量）
@@ -70,6 +74,9 @@ var (
 
 	// HTTP 探测结果 (只有 IP，兜底)
 	httpIP string
+
+	// 当前网络环境下可广播的单个 LAN IPv4 地址（由 anet 维护）
+	currentLANIP string
 
 	// 保护锁
 	publicAddrMu sync.RWMutex
@@ -92,6 +99,18 @@ func clearPublicAddrCache() {
 	fmt.Println("已清空公网地址缓存")
 }
 
+func setCurrentLANIP(localIP string) {
+	publicAddrMu.Lock()
+	defer publicAddrMu.Unlock()
+	currentLANIP = parseIPv4String(localIP)
+}
+
+func getCurrentLANIP() string {
+	publicAddrMu.RLock()
+	defer publicAddrMu.RUnlock()
+	return currentLANIP
+}
+
 func logRecoveredPanic(scope string, recovered any) {
 	fmt.Printf("[panic] %s recovered: %v\n%s\n", scope, recovered, debug.Stack())
 }
@@ -105,10 +124,11 @@ const (
 	defaultRelayPeerID      = "QmNzongizPKm6yo1R6riwG4tVEsZmZD6hKriBvAMKHMHcs"
 	defaultRelayIP          = "8.138.0.243"
 	defaultRelayPort        = 31003
-	maxTargetAddrCandidates = 6
+	maxTargetAddrCandidates = 16
 
 	// 协议标识符
-	ProtocolNasMsg = "/wxb_msg" // 接收 NAS 主动推送的消息（如传输进度）
+	ProtocolNasMsg    = "/wxb_msg"    // 接收 NAS 主动推送的消息（如传输进度）
+	ProtocolPathEvent = "/path_event" // 路径事件推送
 )
 
 // ============================================================================
@@ -134,6 +154,9 @@ func getDefaultRelayAddrInfo() peer.AddrInfo {
 // clearPeerBackoff 清除指定节点的 backoff 记录
 // 用于避免 "dial backoff" 错误，允许立即重新连接
 func (n *MobileNode) clearPeerBackoff(peerID peer.ID) {
+	if peerID == "" {
+		return
+	}
 	if n == nil || n.h == nil {
 		fmt.Printf("[clearPeerBackoff] host unavailable, skip peer=%s\n", peerID)
 		return
@@ -146,6 +169,40 @@ func (n *MobileNode) clearPeerBackoff(peerID peer.ID) {
 	if sw, ok := netw.(*swarm.Swarm); ok {
 		sw.Backoff().Clear(peerID)
 		fmt.Printf("已清除 %s 的 backoff 记录\n", peerID)
+	}
+}
+
+func (n *MobileNode) waitForPeerDisconnected(peerID peer.ID, trace string, timeout time.Duration) bool {
+	if peerID == "" || n == nil || n.h == nil {
+		return true
+	}
+	netw := n.h.Network()
+	if netw == nil {
+		return true
+	}
+
+	deadline := time.Now().Add(timeout)
+	for {
+		conns := netw.ConnsToPeer(peerID)
+		connectedness := netw.Connectedness(peerID)
+		if connectedness == network.NotConnected && len(conns) == 0 {
+			logConnectTrace(trace, "waitForPeerDisconnected: peer=%s 已断开", peerID)
+			return true
+		}
+
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+
+		if time.Now().After(deadline) {
+			logConnectTrace(trace, "waitForPeerDisconnected: timeout peer=%s connectedness=%s conns=%d",
+				peerID,
+				connectednessToString(connectedness),
+				len(conns),
+			)
+			return false
+		}
+		time.Sleep(peerDisconnectPollInterval)
 	}
 }
 
@@ -270,6 +327,9 @@ type MobileNode struct {
 	activeDirectPathPeerID string
 	activeDirectPathSource string
 	activeDirectPathRemote string
+	lastPathEventTargetID  string
+	lastPathEventPrimary   string
+	lastPathEventRemote    string
 }
 
 const directPathTraceTTL = 2 * time.Minute
@@ -300,6 +360,9 @@ func (n *MobileNode) clearDirectPathTraceLocked() {
 	n.activeDirectPathPeerID = ""
 	n.activeDirectPathSource = ""
 	n.activeDirectPathRemote = ""
+	n.lastPathEventTargetID = ""
+	n.lastPathEventPrimary = ""
+	n.lastPathEventRemote = ""
 }
 
 func (n *MobileNode) clearDirectPathTraceForPeerLocked(target peer.ID) {
@@ -342,6 +405,18 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 	}
 
 	switch evt.Type {
+	case holepunch.StartHolePunchEvtT:
+		startEvt, ok := evt.Evt.(*holepunch.StartHolePunchEvt)
+		if !ok {
+			return
+		}
+		directPathLogf(
+			"holepunch_start remotePeer=%s candidateAddrs=%v rtt=%s peerstore=%s",
+			remotePeerID,
+			startEvt.RemoteAddrs,
+			startEvt.RTT,
+			formatMultiaddrs(t.node.h.Peerstore().Addrs(evt.Remote)),
+		)
 	case holepunch.EndHolePunchEvtT:
 		hpEvt, ok := evt.Evt.(*holepunch.EndHolePunchEvt)
 		if !ok {
@@ -350,6 +425,9 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 		t.node.lastHolePunchPeerID = remotePeerID
 		t.node.lastHolePunchSuccess = hpEvt.Success
 		t.node.lastHolePunchAtUnix = evt.Timestamp
+		if hpEvt.Success {
+			t.node.emitPathEventAsync("holepunch_success", 300*time.Millisecond)
+		}
 	case holepunch.DirectDialEvtT:
 		directEvt, ok := evt.Evt.(*holepunch.DirectDialEvt)
 		if !ok {
@@ -358,7 +436,160 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 		t.node.lastDirectDialPeerID = remotePeerID
 		t.node.lastDirectDialSuccess = directEvt.Success
 		t.node.lastDirectDialAtUnix = evt.Timestamp
+		directPathLogf(
+			"direct_dial remotePeer=%s success=%t err=%s peerstore=%s",
+			remotePeerID,
+			directEvt.Success,
+			directEvt.Error,
+			formatMultiaddrs(t.node.h.Peerstore().Addrs(evt.Remote)),
+		)
+		if directEvt.Success {
+			t.node.emitPathEventAsync("direct_dial_success", 300*time.Millisecond)
+		}
+	case holepunch.ProtocolErrorEvtT:
+		protocolEvt, ok := evt.Evt.(*holepunch.ProtocolErrorEvt)
+		if !ok {
+			return
+		}
+		directPathLogf(
+			"holepunch_protocol_error remotePeer=%s err=%s peerstore=%s",
+			remotePeerID,
+			protocolEvt.Error,
+			formatMultiaddrs(t.node.h.Peerstore().Addrs(evt.Remote)),
+		)
 	}
+}
+
+type PathEvent struct {
+	Type                string `json:"type"`
+	TargetPeerID        string `json:"targetPeerId"`
+	PrimaryPath         string `json:"primaryPath"`
+	PathTruth           string `json:"pathTruth"`
+	RemoteAddr          string `json:"remoteAddr"`
+	AvailablePathMask   int    `json:"availablePathMask"`
+	RelayConnectedness  string `json:"relayConnectedness"`
+	TargetConnectedness string `json:"targetConnectedness"`
+	Source              string `json:"source"`
+	Trigger             string `json:"trigger"`
+	EventAtUnix         int64  `json:"eventAtUnix"`
+}
+
+func pathTruthFromPrimaryPath(primary string) string {
+	switch primary {
+	case "direct_lan":
+		return "directLan"
+	case "direct_holepunch":
+		return "directHolepunch"
+	case "direct_public":
+		return "directPublic"
+	case "relay":
+		return "relay"
+	default:
+		return "none"
+	}
+}
+
+func pathRank(primary string) int {
+	switch primary {
+	case "direct_lan":
+		return 4
+	case "direct_holepunch":
+		return 3
+	case "direct_public":
+		return 2
+	case "relay":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (n *MobileNode) shouldObservePathForPeer(peerID peer.ID) bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if peerID == "" {
+		return false
+	}
+	return peerID == n.targetPeer.ID || peerID == n.relayPeer.ID
+}
+
+func (n *MobileNode) emitPathEventAsync(trigger string, delay time.Duration) {
+	if n == nil {
+		return
+	}
+	go func() {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+
+		info := n.GetConnectionInfo()
+		if info == nil || info.TargetPeerID == "" {
+			return
+		}
+
+		event := PathEvent{
+			TargetPeerID:        info.TargetPeerID,
+			PrimaryPath:         info.PrimaryPath,
+			PathTruth:           pathTruthFromPrimaryPath(info.PrimaryPath),
+			RemoteAddr:          info.RemoteAddr,
+			AvailablePathMask:   info.AvailablePathMask,
+			RelayConnectedness:  info.RelayConnectedness,
+			TargetConnectedness: info.TargetConnectedness,
+			Source:              info.DirectPathSource,
+			Trigger:             trigger,
+			EventAtUnix:         time.Now().UnixMilli(),
+		}
+
+		n.mu.Lock()
+		handler := n.msgHandler
+		prevTargetID := n.lastPathEventTargetID
+		prevPrimary := n.lastPathEventPrimary
+		prevRemote := n.lastPathEventRemote
+		if handler == nil {
+			n.mu.Unlock()
+			return
+		}
+		if prevTargetID == event.TargetPeerID &&
+			prevPrimary == event.PrimaryPath &&
+			prevRemote == event.RemoteAddr {
+			n.mu.Unlock()
+			return
+		}
+
+		event.Type = "path_observed"
+		if prevTargetID == event.TargetPeerID {
+			prevRank := pathRank(prevPrimary)
+			currRank := pathRank(event.PrimaryPath)
+			switch {
+			case currRank > prevRank:
+				event.Type = "path_upgraded"
+			case currRank < prevRank:
+				event.Type = "path_downgraded"
+			}
+		}
+
+		n.lastPathEventTargetID = event.TargetPeerID
+		n.lastPathEventPrimary = event.PrimaryPath
+		n.lastPathEventRemote = event.RemoteAddr
+		n.mu.Unlock()
+
+		payload, err := json.Marshal(event)
+		if err != nil {
+			directPathLogf("emit path event failed marshal trigger=%s err=%v", trigger, err)
+			return
+		}
+		directPathLogf(
+			"emit path event type=%s trigger=%s target=%s primary=%s source=%s remote=%s mask=%d",
+			event.Type,
+			event.Trigger,
+			event.TargetPeerID,
+			event.PrimaryPath,
+			event.Source,
+			event.RemoteAddr,
+			event.AvailablePathMask,
+		)
+		handler.OnMessage(ProtocolPathEvent, string(payload))
+	}()
 }
 
 func (n *MobileNode) nextConnectTraceLocked() string {
@@ -482,9 +713,10 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	// 获取默认中继地址
 	relayAddrInfo := getDefaultRelayAddrInfo()
 
-	// 使用 anet 获取本地 IP（Android 专用）
-	localIPs := getLocalIPsFromAnet()
-	fmt.Printf("[StartHost] anet 发现的内网 IP: %v\n", localIPs)
+	// 使用 anet 获取当前本地 IP（Android 专用）
+	localIP := getCurrentLANIPFromAnet()
+	setCurrentLANIP(localIP)
+	fmt.Printf("[StartHost] anet 当前内网 IP: %s\n", localIP)
 
 	// 随机选择可用端口
 	tcpPort := findAvailablePort("tcp")
@@ -501,10 +733,10 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		fmt.Sprintf("/ip4/0.0.0.0/udp/%d/quic-v1", udpPort),
 	}
 	// 追加内网 IP 的监听地址
-	for _, ip := range localIPs {
+	if localIP != "" {
 		listenAddrs = append(listenAddrs,
-			fmt.Sprintf("/ip4/%s/tcp/%d", ip, tcpPort),
-			fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", ip, udpPort),
+			fmt.Sprintf("/ip4/%s/tcp/%d", localIP, tcpPort),
+			fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", localIP, udpPort),
 		)
 	}
 	fmt.Printf("[StartHost] 监听地址: %v\n", listenAddrs)
@@ -516,65 +748,72 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		libp2p.EnableHolePunching(
 			holepunch.WithTracer(&mobileHolePunchTracer{node: n}),
 		),
+
 		libp2p.EnableAutoNATv2(),
 		libp2p.ForceReachabilityPrivate(),
 		libp2p.AddrsFactory(func(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
 			publicAddrMu.RLock()
 			logEnabled := enableAddrsFactoryLog
 			publicAddrMu.RUnlock()
+			currentLANIP := getCurrentLANIP()
+			removedLocalAddrs := make([]string, 0)
+			injectedLocalAddrs := make([]string, 0)
+			listenerState := getListenerTransportState(addrs, n.h, tcpPort, udpPort)
 
 			if logEnabled {
-				fmt.Printf("[AddrsFactory] 输入地址数量: %d\n", len(addrs))
-				for i, addr := range addrs {
-					fmt.Printf("[AddrsFactory] 输入[%d]: %s\n", i, addr.String())
-				}
+				fmt.Printf("[AddrsFactory] 当前 LAN IP: %s\n", currentLANIP)
+				fmt.Printf("[AddrsFactory] 当前监听快照: %s\n", listenerState.DebugString())
 			}
 
 			result := make([]multiaddr.Multiaddr, 0, len(addrs)+4)
 
-			// 1. 保留原有地址（过滤 127.0.0.1，但保留中继地址和内网地址）
+			// 1. 保留非本地私网的地址；本地私网地址统一由当前 LAN IP 重建，避免残留旧 Wi-Fi IP。
 			for _, addr := range addrs {
 				s := addr.String()
 				if strings.Contains(s, "/ip4/127.0.0.1/") && !strings.Contains(s, "p2p-circuit") {
 					continue
 				}
+				if shouldReplaceLocalListenerAddr(addr, tcpPort, udpPort) {
+					if logEnabled {
+						removedLocalAddrs = append(removedLocalAddrs, s)
+					}
+					continue
+				}
 				result = append(result, addr)
 			}
 
-			// 读取公网地址探测结果
-			publicAddrMu.RLock()
-			sIP, sPort := stunIP, stunPort
-			hIP := httpIP
-			publicAddrMu.RUnlock()
-
-			// 2. STUN 探测的地址（最准确，优先）
-			if sIP != "" && sPort > 0 {
-				if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", sIP, sPort)); err == nil {
-					if !containsAddr(result, ma) {
-						result = append(result, ma)
+			// 2. 重新注入当前网络环境下的 LAN 地址。
+			if currentLANIP != "" {
+				for _, port := range listenerState.TCPPorts {
+					if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/tcp/%d", currentLANIP, port)); err == nil {
+						if !containsAddr(result, ma) {
+							result = append(result, ma)
+							if logEnabled {
+								injectedLocalAddrs = append(injectedLocalAddrs, ma.String())
+							}
+						}
+					}
+				}
+				for _, port := range listenerState.QUICPorts {
+					if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", currentLANIP, port)); err == nil {
+						if !containsAddr(result, ma) {
+							result = append(result, ma)
+							if logEnabled {
+								injectedLocalAddrs = append(injectedLocalAddrs, ma.String())
+							}
+						}
 					}
 				}
 			}
 
-			// 3. HTTP 探测的 IP + 本地端口（兜底）
-			if hIP != "" {
-				if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/tcp/%d", hIP, tcpPort)); err == nil {
-					if !containsAddr(result, ma) {
-						result = append(result, ma)
-					}
-				}
-				if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", hIP, udpPort)); err == nil {
-					if !containsAddr(result, ma) {
-						result = append(result, ma)
-					}
-				}
-			}
+			// 3. 不再手工拼接公网直连地址。
+			// Android 上通过独立 socket 得到的 STUN/HTTP 结果无法稳定映射到 libp2p
+			// 实际使用的传输 socket，错误的外部地址比没有更糟。跨网直连候选统一交给
+			// libp2p 自身的 observed addr / relay 机制学习。
 
 			if logEnabled {
-				fmt.Printf("[AddrsFactory] 输出地址数量: %d\n", len(result))
-				for i, addr := range result {
-					fmt.Printf("[AddrsFactory] 输出[%d]: %s\n", i, addr.String())
-				}
+				fmt.Printf("[AddrsFactory] 已移除旧 LAN 地址: %v\n", removedLocalAddrs)
+				fmt.Printf("[AddrsFactory] 已注入新 LAN 地址: %v\n", injectedLocalAddrs)
 			}
 
 			return result
@@ -587,10 +826,6 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		return nil, fmt.Errorf("创建主机失败: %v", err)
 	}
 	n.h = h
-
-	// 启动公网地址探测（STUN + HTTP 并行，异步执行）
-	fmt.Println("正在探测公网地址...")
-	go detectPublicAddresses()
 
 	fmt.Printf("App Host 启动成功. 节点ID: %s\n", n.h.ID().String())
 	for _, addr := range n.h.Addrs() {
@@ -661,8 +896,8 @@ func (n *MobileNode) ReconnectToRelay(relayAddr string, nasPeerID string) (err e
 	return err
 }
 
-// ClearPublicAddrCache 清空当前缓存的公网地址探测结果。
-// 网络切换时应先清空旧值，再重新探测，避免旧公网地址污染新连接。
+// ClearPublicAddrCache 保留给旧桥接层兼容。
+// 当前不再将 STUN/HTTP 探测结果注入 AddrsFactory，因此清空该缓存不会影响地址广播。
 func (n *MobileNode) ClearPublicAddrCache() {
 	clearPublicAddrCache()
 }
@@ -708,72 +943,64 @@ func (n *MobileNode) RefreshListenAddrs() (err error) {
 		return fmt.Errorf("端口未初始化")
 	}
 
-	// 网络变化时先清空旧公网地址，避免 AddrsFactory 继续输出过期值。
-	clearPublicAddrCache()
+	beforeLANIP := getCurrentLANIP()
+	beforeAdvertised := n.h.Addrs()
+	beforeLocalAdvertised := filterLocalAdvertisedListenerAddrs(beforeAdvertised, n.tcpPort, n.udpPort)
 
 	// 获取当前内网 IP
-	localIPs := getLocalIPsFromAnet()
-	fmt.Printf("[RefreshListenAddrs] anet 发现的内网 IP: %v\n", localIPs)
-
-	if len(localIPs) == 0 {
-		fmt.Println("[RefreshListenAddrs] 未发现内网 IP，跳过内网监听更新，继续重新探测公网地址")
-		go detectPublicAddresses()
-		return nil
-	}
+	localIP := getCurrentLANIPFromAnet()
+	setCurrentLANIP(localIP)
+	fmt.Printf("[RefreshListenAddrs] anet 当前内网 IP: %s\n", localIP)
+	fmt.Printf("[RefreshListenAddrs] 旧 LAN IP: %s\n", beforeLANIP)
+	fmt.Printf("[RefreshListenAddrs] 新 LAN IP: %s\n", getCurrentLANIP())
 
 	// 获取当前已监听的地址
 	currentAddrs := n.h.Network().ListenAddresses()
-	currentAddrSet := make(map[string]bool)
-	for _, addr := range currentAddrs {
-		currentAddrSet[addr.String()] = true
-	}
 	fmt.Printf("[RefreshListenAddrs] 当前监听地址: %v\n", currentAddrs)
-
-	// 为新的内网 IP 添加监听
-	addedCount := 0
-	for _, ip := range localIPs {
-		// TCP 地址
-		tcpAddrStr := fmt.Sprintf("/ip4/%s/tcp/%d", ip, n.tcpPort)
-		if !currentAddrSet[tcpAddrStr] {
-			tcpAddr, err := multiaddr.NewMultiaddr(tcpAddrStr)
-			if err != nil {
-				fmt.Printf("[RefreshListenAddrs] 解析 TCP 地址失败: %v\n", err)
-				continue
-			}
-			if err := n.h.Network().Listen(tcpAddr); err != nil {
-				fmt.Printf("[RefreshListenAddrs] 监听 TCP %s 失败: %v\n", tcpAddrStr, err)
-			} else {
-				fmt.Printf("[RefreshListenAddrs] 成功添加 TCP 监听: %s\n", tcpAddrStr)
-				addedCount++
-			}
-		}
-
-		// QUIC 地址
-		udpAddrStr := fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", ip, n.udpPort)
-		if !currentAddrSet[udpAddrStr] {
-			udpAddr, err := multiaddr.NewMultiaddr(udpAddrStr)
-			if err != nil {
-				fmt.Printf("[RefreshListenAddrs] 解析 UDP 地址失败: %v\n", err)
-				continue
-			}
-			if err := n.h.Network().Listen(udpAddr); err != nil {
-				fmt.Printf("[RefreshListenAddrs] 监听 QUIC %s 失败: %v\n", udpAddrStr, err)
-			} else {
-				fmt.Printf("[RefreshListenAddrs] 成功添加 QUIC 监听: %s\n", udpAddrStr)
-				addedCount++
-			}
-		}
-	}
-
-	// 打印更新后的监听地址
-	newAddrs := n.h.Network().ListenAddresses()
-	fmt.Printf("[RefreshListenAddrs] 更新后监听地址数量: %d, 新增: %d\n", len(newAddrs), addedCount)
-	for i, addr := range newAddrs {
+	fmt.Printf(
+		"[RefreshListenAddrs] 准备同步真实监听集合与地址广播；当前监听地址数量: %d\n",
+		len(currentAddrs),
+	)
+	for i, addr := range currentAddrs {
 		fmt.Printf("[RefreshListenAddrs] 监听[%d]: %s\n", i, addr.String())
 	}
+	listenerState := getListenerTransportState(currentAddrs, n.h, n.tcpPort, n.udpPort)
+	fmt.Printf("[RefreshListenAddrs] 当前监听快照: %s\n", listenerState.DebugString())
 
-	// 重新探测公网地址（网络变化后公网 IP 可能也变了）
-	go detectPublicAddresses()
+	if err := n.refreshConcreteLANListenersLocked("refresh_listen_addrs", beforeLANIP, localIP); err != nil {
+		fmt.Printf("[RefreshListenAddrs] listener soft reset 失败: %v\n", err)
+	}
+
+	// 清理网络切换前的地址与拨号状态，让下一轮重连基于新网络重新学习。
+	if n.targetPeer.ID != "" {
+		fmt.Printf("[RefreshListenAddrs] 清理目标旧状态: peer=%s peerstore=%s\n",
+			n.targetPeer.ID,
+			formatMultiaddrs(n.h.Peerstore().Addrs(n.targetPeer.ID)),
+		)
+		n.forceDisconnectPeer(n.targetPeer.ID, "refresh_listen_addrs")
+		n.waitForPeerDisconnected(n.targetPeer.ID, "refresh_listen_addrs", peerDisconnectTimeout)
+		n.clearPeerBackoff(n.targetPeer.ID)
+		n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
+	}
+	if n.relayPeer.ID != "" {
+		fmt.Printf("[RefreshListenAddrs] 清理中继旧状态: peer=%s peerstore=%s\n",
+			n.relayPeer.ID,
+			formatMultiaddrs(n.h.Peerstore().Addrs(n.relayPeer.ID)),
+		)
+		n.forceDisconnectPeer(n.relayPeer.ID, "refresh_listen_addrs")
+		n.waitForPeerDisconnected(n.relayPeer.ID, "refresh_listen_addrs", peerDisconnectTimeout)
+		n.clearPeerBackoff(n.relayPeer.ID)
+		n.relayReserv = nil
+	}
+
+	afterAdvertised := n.h.Addrs()
+	afterLocalAdvertised := filterLocalAdvertisedListenerAddrs(afterAdvertised, n.tcpPort, n.udpPort)
+	addedLocal, removedLocal := diffStringSets(afterLocalAdvertised, beforeLocalAdvertised)
+	fmt.Printf("[RefreshListenAddrs] 刷新前本地广播地址: %v\n", beforeLocalAdvertised)
+	fmt.Printf("[RefreshListenAddrs] 刷新后本地广播地址: %v\n", afterLocalAdvertised)
+	fmt.Printf("[RefreshListenAddrs] 新增的本地广播地址: %v\n", addedLocal)
+	fmt.Printf("[RefreshListenAddrs] 被清理的旧本地广播地址: %v\n", removedLocal)
+	fmt.Printf("[RefreshListenAddrs] 刷新后完整广播地址: %s\n", formatMultiaddrs(afterAdvertised))
 
 	return nil
 }
@@ -825,40 +1052,94 @@ func (n *MobileNode) connectionDebugSummaryLocked() string {
 		return "host=nil"
 	}
 
+	hostAddrs := formatMultiaddrs(n.h.Addrs())
 	relayPeerID := ""
 	relayConnectedness := "NotConnected"
 	relayAddrCount := 0
+	relayPeerstoreAddrs := "[]"
 	if n.relayPeer.ID != "" {
 		relayPeerID = n.relayPeer.ID.String()
 		relayConnectedness = connectednessToString(n.h.Network().Connectedness(n.relayPeer.ID))
-		relayAddrCount = len(n.h.Peerstore().Addrs(n.relayPeer.ID))
+		relayAddrs := n.h.Peerstore().Addrs(n.relayPeer.ID)
+		relayAddrCount = len(relayAddrs)
+		relayPeerstoreAddrs = formatMultiaddrs(relayAddrs)
 	}
 
 	targetPeerID := ""
 	targetConnectedness := "NotConnected"
 	targetAddrCount := 0
 	targetConnCount := 0
+	targetConnRemotes := "[]"
+	targetPeerstoreAddrs := "[]"
 	if n.targetPeer.ID != "" {
 		targetPeerID = n.targetPeer.ID.String()
 		targetConnectedness = connectednessToString(n.h.Network().Connectedness(n.targetPeer.ID))
-		targetAddrCount = len(n.h.Peerstore().Addrs(n.targetPeer.ID))
-		targetConnCount = len(n.h.Network().ConnsToPeer(n.targetPeer.ID))
+		targetAddrs := n.h.Peerstore().Addrs(n.targetPeer.ID)
+		targetAddrCount = len(targetAddrs)
+		targetPeerstoreAddrs = formatMultiaddrs(targetAddrs)
+		targetConns := n.h.Network().ConnsToPeer(n.targetPeer.ID)
+		targetConnCount = len(targetConns)
+		targetConnRemotes = formatConnRemotes(targetConns)
+	}
+
+	relayConnRemotes := "[]"
+	if n.relayPeer.ID != "" {
+		relayConnRemotes = formatConnRemotes(n.h.Network().ConnsToPeer(n.relayPeer.ID))
 	}
 
 	return fmt.Sprintf(
-		"relayPeer=%s relayConn=%s relayAddrCount=%d targetPeer=%s targetConn=%s targetAddrCount=%d targetConnCount=%d hpPeer=%s hpSuccess=%t directDialPeer=%s directDialSuccess=%t",
+		"hostAddrs=%s relayPeer=%s relayConn=%s relayAddrCount=%d relayAddrs=%s relayConns=%s targetPeer=%s targetConn=%s targetAddrCount=%d targetAddrs=%s targetConnCount=%d targetConns=%s hpPeer=%s hpSuccess=%t directDialPeer=%s directDialSuccess=%t",
+		hostAddrs,
 		relayPeerID,
 		relayConnectedness,
 		relayAddrCount,
+		relayPeerstoreAddrs,
+		relayConnRemotes,
 		targetPeerID,
 		targetConnectedness,
 		targetAddrCount,
+		targetPeerstoreAddrs,
 		targetConnCount,
+		targetConnRemotes,
 		n.lastHolePunchPeerID,
 		n.lastHolePunchSuccess,
 		n.lastDirectDialPeerID,
 		n.lastDirectDialSuccess,
 	)
+}
+
+func formatConnRemotes(conns []network.Conn) string {
+	if len(conns) == 0 {
+		return "[]"
+	}
+	remotes := make([]string, 0, len(conns))
+	for _, conn := range conns {
+		if conn == nil || conn.RemoteMultiaddr() == nil {
+			continue
+		}
+		remotes = append(remotes, conn.RemoteMultiaddr().String())
+	}
+	if len(remotes) == 0 {
+		return "[]"
+	}
+	return "[" + strings.Join(remotes, ", ") + "]"
+}
+
+func formatMultiaddrs(addrs []multiaddr.Multiaddr) string {
+	if len(addrs) == 0 {
+		return "[]"
+	}
+	values := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		if addr == nil {
+			continue
+		}
+		values = append(values, addr.String())
+	}
+	if len(values) == 0 {
+		return "[]"
+	}
+	return "[" + strings.Join(values, ", ") + "]"
 }
 
 func isRecentTrace(tsUnix int64) bool {
@@ -930,6 +1211,25 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 			}
 		}
 	}()
+	// defer func() {
+	// 	if !enableDirectPathDiagnostics || info == nil {
+	// 		return
+	// 	}
+	// 	directPathLogf(
+	// 		"bridge_return target=%s type=%s primary=%s source=%s remote=%s mask=%d connectedness=%s relay=%s targetConn=%s hpSuccess=%t directSuccess=%t",
+	// 		info.TargetPeerID,
+	// 		info.Type,
+	// 		info.PrimaryPath,
+	// 		info.DirectPathSource,
+	// 		info.RemoteAddr,
+	// 		info.AvailablePathMask,
+	// 		info.Connectedness,
+	// 		info.RelayConnectedness,
+	// 		info.TargetConnectedness,
+	// 		info.LastHolePunchSuccess,
+	// 		info.LastDirectDialSuccess,
+	// 	)
+	// }()
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 
@@ -1057,24 +1357,15 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 
 	info.DebugSummary = n.connectionDebugSummaryLocked()
 	directPathLogf(
-		"target=%s type=%s primary=%s source=%s remote=%s mask=%d relayConn=%s targetConn=%s hpSuccess=%t hpAgeMs=%d directSuccess=%t directAgeMs=%d stickyPeer=%s stickySource=%s stickyRemote=%s ttlMs=%d debug=%s",
-		info.TargetPeerID,
-		info.Type,
+		"path=%s source=%s remote=%s relayConn=%s targetConn=%s hpSuccess=%t directSuccess=%t hostAddrs=%s",
 		info.PrimaryPath,
 		info.DirectPathSource,
 		info.RemoteAddr,
-		info.AvailablePathMask,
 		info.RelayConnectedness,
 		info.TargetConnectedness,
 		info.LastHolePunchSuccess,
-		directPathTraceAgeMillis(info.LastHolePunchAtUnix),
 		info.LastDirectDialSuccess,
-		directPathTraceAgeMillis(info.LastDirectDialAtUnix),
-		n.activeDirectPathPeerID,
-		n.activeDirectPathSource,
-		n.activeDirectPathRemote,
-		directPathTraceTTL.Milliseconds(),
-		info.DebugSummary,
+		formatMultiaddrs(n.h.Addrs()),
 	)
 	logger.Debugf("[GetConnectionInfo] 类型: %s, 远端: %s", info.Type, info.RemoteAddr)
 	return info
@@ -1526,6 +1817,7 @@ func (n *MobileNode) DisconnectTarget() (err error) {
 	logConnectTrace(trace, "DisconnectTarget: 断开 target=%s", targetPeerID)
 
 	n.forceDisconnectPeer(targetPeerID, trace)
+	n.waitForPeerDisconnected(targetPeerID, trace, peerDisconnectTimeout)
 	n.clearPeerBackoff(targetPeerID)
 	n.clearDirectPathTraceForPeerLocked(targetPeerID)
 	n.targetPeer = peer.AddrInfo{}
@@ -1571,6 +1863,67 @@ func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
 		connectednessToString(netw.Connectedness(peerID)),
 		len(netw.ConnsToPeer(peerID)),
 	)
+}
+
+func (n *MobileNode) connectTargetViaRelayLocked(trace string, relayInfo peer.AddrInfo, targetPeerID peer.ID, force bool) error {
+	if n == nil || n.h == nil {
+		return fmt.Errorf("节点未启动")
+	}
+	if targetPeerID == "" {
+		return fmt.Errorf("目标节点为空")
+	}
+
+	targetAddrs, err := buildTargetRelayAddrs(relayInfo, targetPeerID)
+	if err != nil {
+		logConnectTrace(trace, "构造目标中继地址失败: %v", err)
+		return err
+	}
+
+	targetPeerAddrInfo := peer.AddrInfo{ID: targetPeerID, Addrs: targetAddrs}
+	logConnectTrace(trace, "目标: %s, 候选地址: %d", targetPeerID, len(targetAddrs))
+	logConnectTrace(trace, "目标旧 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
+
+	if n.targetPeer.ID != "" {
+		if n.targetPeer.ID != targetPeerID {
+			n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
+		}
+		if !force {
+			n.forceDisconnectPeer(n.targetPeer.ID, trace)
+			n.waitForPeerDisconnected(n.targetPeer.ID, trace, peerDisconnectTimeout)
+		}
+	}
+	n.clearDirectPathTraceForPeerLocked(targetPeerID)
+	n.clearPeerBackoff(targetPeerID)
+
+	n.targetPeer = targetPeerAddrInfo
+	n.h.Peerstore().ClearAddrs(targetPeerAddrInfo.ID)
+	n.h.Peerstore().AddAddrs(targetPeerAddrInfo.ID, targetPeerAddrInfo.Addrs, peerstore.PermanentAddrTTL)
+	logConnectTrace(trace, "目标写入后 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
+
+	connectCtx, connectCancel := context.WithTimeout(n.ctx, 10*time.Second)
+	defer connectCancel()
+
+	if err := n.h.Connect(connectCtx, targetPeerAddrInfo); err != nil {
+		errStr := err.Error()
+		logConnectTrace(trace, "目标预热失败后的 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
+		logConnectTrace(trace, "目标预热失败 class=%s err=%v snapshot=%s", classifyStreamError(err), err, n.connectionDebugSummaryLocked())
+
+		if strings.Contains(errStr, "NO_RESERVATION") {
+			logConnectTrace(trace, "NAS 端无预留 (NO_RESERVATION)，不启动后台重获")
+			return fmt.Errorf("NAS 节点未在中继注册 (NO_RESERVATION): %v", err)
+		}
+
+		if strings.Contains(errStr, "rate limit") {
+			logConnectTrace(trace, "中继限流 (rate limit)，不启动后台重获")
+			return fmt.Errorf("中继服务器限流 (rate limit): %v", err)
+		}
+
+		return fmt.Errorf("目标节点不可达: %v", err)
+	}
+
+	logConnectTrace(trace, "目标预热成功后的 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
+	logConnectTrace(trace, "目标预热成功")
+	return nil
 }
 
 // parseRelayAddrInfo 解析中继地址字符串为 AddrInfo
@@ -1624,18 +1977,27 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 	logConnectTrace(trace, "阶段1 建立中继连接")
 
 	if force {
-		// 强制模式语义收紧：
-		// 只要上层明确要求 force reconnect（通常由网络变化触发），旧 relay 一律视为失效。
-		// 这样做可以避免“旧连接看似还活着，但实际上 target/relay 已不可用”的长时间验证等待。
-		// 如果后续需要回滚这次策略实验，只需要恢复这个 force 分支的旧逻辑即可。
+		// 硬网络切换后，旧 target / relay 连接、旧 NAT 映射、旧 observed addr
+		// 都不再可信。先把 target 和 relay 一起断干净，再开始重建。
 		relayState := netw.Connectedness(relayInfo.ID)
 		reserveValid := n.relayReserv != nil && n.relayReserv.Expiration.After(time.Now())
-		logConnectTrace(trace, "强制模式：无条件清理旧 relay 后重建 (connectedness=%s, reserveValid=%v)",
+		logConnectTrace(trace, "强制模式：先清 target/relay 再重建 (relayConnectedness=%s, reserveValid=%v)",
 			connectednessToString(relayState), reserveValid)
+
+		if n.targetPeer.ID != "" {
+			logConnectTrace(trace, "强制模式：清理旧 target=%s", n.targetPeer.ID)
+			n.forceDisconnectPeer(n.targetPeer.ID, trace)
+			n.waitForPeerDisconnected(n.targetPeer.ID, trace, peerDisconnectTimeout)
+			n.clearPeerBackoff(n.targetPeer.ID)
+			n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
+		}
+
+		logConnectTrace(trace, "强制模式：清理旧 relay=%s", relayInfo.ID)
 		n.forceDisconnectPeer(relayInfo.ID, trace)
+		n.waitForPeerDisconnected(relayInfo.ID, trace, peerDisconnectTimeout)
 		n.clearPeerBackoff(relayInfo.ID)
 		n.relayReserv = nil // 网络变化后旧 reservation 一律作废
-		logConnectTrace(trace, "等待 relay 清理旧连接: %v", relayReconnectCooldown)
+
 		time.Sleep(relayReconnectCooldown)
 
 		logConnectTrace(trace, "重新连接中继...")
@@ -1720,55 +2082,12 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		return false, fmt.Errorf("解析NAS节点ID失败: %v", err)
 	}
 
-	targetAddrs, err := buildTargetRelayAddrs(relayInfo, targetPeerID)
-	if err != nil {
-		logConnectTrace(trace, "构造目标中继地址失败: %v", err)
+	if err := n.connectTargetViaRelayLocked(trace, relayInfo, targetPeerID, force); err != nil {
 		return false, err
 	}
 
-	targetPeerAddrInfo := peer.AddrInfo{ID: targetPeerID, Addrs: targetAddrs}
-	logConnectTrace(trace, "目标: %s, 候选地址: %d", targetPeerID, len(targetAddrs))
-
-	// 清理旧目标连接
-	if n.targetPeer.ID != "" {
-		if n.targetPeer.ID != targetPeerID {
-			n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
-		}
-		n.forceDisconnectPeer(n.targetPeer.ID, trace)
-	}
-	n.clearDirectPathTraceForPeerLocked(targetPeerID)
-	n.clearPeerBackoff(targetPeerID)
-
-	// 写入目标地址到 peerstore
-	n.targetPeer = targetPeerAddrInfo
-	n.h.Peerstore().ClearAddrs(targetPeerAddrInfo.ID)
-	n.h.Peerstore().AddAddrs(targetPeerAddrInfo.ID, targetPeerAddrInfo.Addrs, peerstore.PermanentAddrTTL)
-
-	// 目标预热：10 秒超时
-	connectCtx, connectCancel := context.WithTimeout(n.ctx, 10*time.Second)
-	if err := n.h.Connect(connectCtx, targetPeerAddrInfo); err != nil {
-		connectCancel()
-		errStr := err.Error()
-		logConnectTrace(trace, "目标预热失败 class=%s err=%v snapshot=%s", classifyStreamError(err), err, n.connectionDebugSummaryLocked())
-
-		if strings.Contains(errStr, "NO_RESERVATION") {
-			// NAS 端在中继上没有预留，客户端无法解决，不启动后台重获
-			logConnectTrace(trace, "NAS 端无预留 (NO_RESERVATION)，不启动后台重获")
-			return false, fmt.Errorf("NAS 节点未在中继注册 (NO_RESERVATION): %v", err)
-		}
-
-		if strings.Contains(errStr, "rate limit") {
-			// 中继限流，不启动后台重获（会加重限流）
-			logConnectTrace(trace, "中继限流 (rate limit)，不启动后台重获")
-			return false, fmt.Errorf("中继服务器限流 (rate limit): %v", err)
-		}
-
-		return false, fmt.Errorf("目标节点不可达: %v", err)
-	}
-	connectCancel()
-
-	logConnectTrace(trace, "目标预热成功")
 	logConnectTrace(trace, "完成 snapshot=%s", n.connectionDebugSummaryLocked())
+	n.emitPathEventAsync("connect_complete", 100*time.Millisecond)
 	return true, nil
 }
 
@@ -2071,9 +2390,41 @@ func isPortAvailable(network string, port int) bool {
 	return true
 }
 
-// getLocalIPsFromAnet 使用 anet 库获取本地 IPv4 地址（Android 专用）
-func getLocalIPsFromAnet() []string {
-	var result []string
+type lanCandidate struct {
+	ifaceName string
+	ip        string
+}
+
+// getCurrentLANIPFromAnet 使用 anet 枚举候选内网 IPv4，并选择当前出网路径对应的那个地址。
+func getCurrentLANIPFromAnet() string {
+	candidates := getLANIPCandidatesFromAnet()
+	if len(candidates) == 0 {
+		fmt.Println("anet 当前内网 IP: []")
+		return ""
+	}
+	if len(candidates) == 1 {
+		fmt.Printf("anet 当前内网 IP: [%s]\n", candidates[0].ip)
+		return candidates[0].ip
+	}
+
+	preferred := detectCurrentOutboundIPv4()
+	if preferred != "" {
+		for _, candidate := range candidates {
+			if candidate.ip == preferred {
+				fmt.Printf("anet 当前内网 IP: [%s] (route-selected from %v)\n", preferred, formatLANCandidates(candidates))
+				return preferred
+			}
+		}
+	}
+
+	selected := candidates[0].ip
+	fmt.Printf("anet 当前内网 IP: [%s] (fallback from %v)\n", selected, formatLANCandidates(candidates))
+	return selected
+}
+
+// getLANIPCandidatesFromAnet 使用 anet 库获取当前所有候选 IPv4（Android 专用）。
+func getLANIPCandidatesFromAnet() []lanCandidate {
+	var result []lanCandidate
 	interfaces, err := anet.Interfaces()
 	if err != nil {
 		fmt.Printf("anet.Interfaces 失败: %v\n", err)
@@ -2098,12 +2449,362 @@ func getLocalIPsFromAnet() []string {
 				continue
 			}
 			if ip4 := ip.To4(); ip4 != nil {
-				result = append(result, ip4.String())
+				result = append(result, lanCandidate{
+					ifaceName: iface.Name,
+					ip:        ip4.String(),
+				})
 			}
 		}
 	}
-	fmt.Printf("anet 发现内网 IP: %v\n", result)
+	fmt.Printf("anet 候选内网 IP: %v\n", formatLANCandidates(result))
 	return result
+}
+
+func detectCurrentOutboundIPv4() string {
+	targets := []string{
+		fmt.Sprintf("%s:%d", defaultRelayIP, defaultRelayPort),
+		"1.1.1.1:53",
+		"8.8.8.8:53",
+	}
+	for _, target := range targets {
+		conn, err := net.Dial("udp4", target)
+		if err != nil {
+			continue
+		}
+		localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+		conn.Close()
+		if !ok || localAddr == nil || localAddr.IP == nil {
+			continue
+		}
+		ip := parseIPv4String(localAddr.IP.String())
+		if ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+func formatLANCandidates(candidates []lanCandidate) string {
+	if len(candidates) == 0 {
+		return "[]"
+	}
+	parts := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.ip == "" {
+			continue
+		}
+		if strings.TrimSpace(candidate.ifaceName) == "" {
+			parts = append(parts, candidate.ip)
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s@%s", candidate.ip, candidate.ifaceName))
+	}
+	if len(parts) == 0 {
+		return "[]"
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func shouldReplaceLocalListenerAddr(addr multiaddr.Multiaddr, tcpPort int, udpPort int) bool {
+	if addr == nil {
+		return false
+	}
+	if strings.Contains(addr.String(), "p2p-circuit") {
+		return false
+	}
+
+	ipStr, err := addr.ValueForProtocol(multiaddr.P_IP4)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+
+	isWildcard := ip4.Equal(net.IPv4zero)
+	isPrivate := ip4.IsPrivate()
+	if !isWildcard && !isPrivate {
+		return false
+	}
+
+	if portStr, err := addr.ValueForProtocol(multiaddr.P_TCP); err == nil {
+		port, convErr := strconv.Atoi(portStr)
+		return convErr == nil && port == tcpPort
+	}
+
+	if portStr, err := addr.ValueForProtocol(multiaddr.P_UDP); err == nil &&
+		strings.Contains(addr.String(), "/quic-v1") {
+		port, convErr := strconv.Atoi(portStr)
+		return convErr == nil && port == udpPort
+	}
+
+	return false
+}
+
+func parseIPv4String(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return ""
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return ""
+	}
+	return ip4.String()
+}
+
+func shouldRefreshConcreteLANListenerAddr(addr multiaddr.Multiaddr, tcpPort int, udpPort int) bool {
+	if addr == nil {
+		return false
+	}
+	if strings.Contains(addr.String(), "p2p-circuit") {
+		return false
+	}
+
+	ipStr, err := addr.ValueForProtocol(multiaddr.P_IP4)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil || ip4.Equal(net.IPv4zero) || !ip4.IsPrivate() {
+		return false
+	}
+
+	if portStr, err := addr.ValueForProtocol(multiaddr.P_TCP); err == nil {
+		port, convErr := strconv.Atoi(portStr)
+		return convErr == nil && port == tcpPort
+	}
+
+	if portStr, err := addr.ValueForProtocol(multiaddr.P_UDP); err == nil &&
+		strings.Contains(addr.String(), "/quic-v1") {
+		port, convErr := strconv.Atoi(portStr)
+		return convErr == nil && port == udpPort
+	}
+
+	return false
+}
+
+func buildConcreteLANListenerAddrs(localIP string, tcpPort int, udpPort int) []multiaddr.Multiaddr {
+	localIP = parseIPv4String(localIP)
+	if localIP == "" {
+		return nil
+	}
+
+	addrs := make([]multiaddr.Multiaddr, 0, 2)
+	if tcpPort > 0 {
+		if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/tcp/%d", localIP, tcpPort)); err == nil {
+			addrs = append(addrs, addr)
+		}
+	}
+	if udpPort > 0 {
+		if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", localIP, udpPort)); err == nil {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}
+
+func filterConcreteLANListenerAddrs(addrs []multiaddr.Multiaddr, tcpPort int, udpPort int) []multiaddr.Multiaddr {
+	if len(addrs) == 0 {
+		return nil
+	}
+	result := make([]multiaddr.Multiaddr, 0, len(addrs))
+	for _, addr := range addrs {
+		if shouldRefreshConcreteLANListenerAddr(addr, tcpPort, udpPort) {
+			result = append(result, addr)
+		}
+	}
+	return multiaddr.Unique(result)
+}
+
+func diffMultiaddrs(current []multiaddr.Multiaddr, previous []multiaddr.Multiaddr) (added []multiaddr.Multiaddr, removed []multiaddr.Multiaddr) {
+	currentSet := make(map[string]multiaddr.Multiaddr, len(current))
+	previousSet := make(map[string]multiaddr.Multiaddr, len(previous))
+
+	for _, addr := range current {
+		if addr != nil {
+			currentSet[addr.String()] = addr
+		}
+	}
+	for _, addr := range previous {
+		if addr != nil {
+			previousSet[addr.String()] = addr
+		}
+	}
+
+	for key, addr := range currentSet {
+		if _, ok := previousSet[key]; !ok {
+			added = append(added, addr)
+		}
+	}
+	for key, addr := range previousSet {
+		if _, ok := currentSet[key]; !ok {
+			removed = append(removed, addr)
+		}
+	}
+
+	added = multiaddr.Unique(added)
+	removed = multiaddr.Unique(removed)
+	sort.Slice(added, func(i, j int) bool { return added[i].Compare(added[j]) < 0 })
+	sort.Slice(removed, func(i, j int) bool { return removed[i].Compare(removed[j]) < 0 })
+	return added, removed
+}
+
+func (n *MobileNode) refreshConcreteLANListenersLocked(trace string, oldLANIP string, newLANIP string) error {
+	if n == nil || n.h == nil || n.h.Network() == nil {
+		return nil
+	}
+
+	current := n.h.Network().ListenAddresses()
+	currentConcrete := filterConcreteLANListenerAddrs(current, n.tcpPort, n.udpPort)
+	desiredConcrete := buildConcreteLANListenerAddrs(newLANIP, n.tcpPort, n.udpPort)
+	toAdd, toRemove := diffMultiaddrs(desiredConcrete, currentConcrete)
+
+	logConnectTrace(trace,
+		"listener soft reset: oldLAN=%s newLAN=%s current=%s desired=%s add=%s remove=%s",
+		oldLANIP,
+		newLANIP,
+		formatMultiaddrs(currentConcrete),
+		formatMultiaddrs(desiredConcrete),
+		formatMultiaddrs(toAdd),
+		formatMultiaddrs(toRemove),
+	)
+
+	if sw, ok := n.h.Network().(*swarm.Swarm); ok {
+		if len(toRemove) > 0 {
+			sw.ListenClose(toRemove...)
+		}
+	}
+
+	if len(toAdd) > 0 {
+		if err := n.h.Network().Listen(toAdd...); err != nil {
+			logConnectTrace(trace, "listener soft reset: Listen 失败 add=%s err=%v", formatMultiaddrs(toAdd), err)
+			return err
+		}
+	}
+
+	logConnectTrace(trace, "listener soft reset: after=%s", formatMultiaddrs(n.h.Network().ListenAddresses()))
+	return nil
+}
+
+type listenerTransportState struct {
+	TCPPorts  []int
+	QUICPorts []int
+}
+
+func (s listenerTransportState) HasTCP() bool {
+	return len(s.TCPPorts) > 0
+}
+
+func (s listenerTransportState) HasQUIC() bool {
+	return len(s.QUICPorts) > 0
+}
+
+func (s listenerTransportState) DebugString() string {
+	return fmt.Sprintf("tcp=%v quic=%v", s.TCPPorts, s.QUICPorts)
+}
+
+func getListenerTransportState(inputAddrs []multiaddr.Multiaddr, h host.Host, fallbackTCP int, fallbackUDP int) listenerTransportState {
+	tcpPorts := make(map[int]struct{})
+	quicPorts := make(map[int]struct{})
+
+	collect := func(addrs []multiaddr.Multiaddr) {
+		for _, addr := range addrs {
+			if addr == nil || strings.Contains(addr.String(), "p2p-circuit") {
+				continue
+			}
+			if portStr, err := addr.ValueForProtocol(multiaddr.P_TCP); err == nil {
+				if port, convErr := strconv.Atoi(portStr); convErr == nil && port > 0 {
+					tcpPorts[port] = struct{}{}
+				}
+			}
+			if portStr, err := addr.ValueForProtocol(multiaddr.P_UDP); err == nil &&
+				strings.Contains(addr.String(), "/quic-v1") {
+				if port, convErr := strconv.Atoi(portStr); convErr == nil && port > 0 {
+					quicPorts[port] = struct{}{}
+				}
+			}
+		}
+	}
+
+	collect(inputAddrs)
+	if h != nil && h.Network() != nil {
+		collect(h.Network().ListenAddresses())
+	}
+
+	if len(tcpPorts) == 0 && fallbackTCP > 0 && h == nil {
+		tcpPorts[fallbackTCP] = struct{}{}
+	}
+	if len(quicPorts) == 0 && fallbackUDP > 0 && h == nil {
+		quicPorts[fallbackUDP] = struct{}{}
+	}
+
+	return listenerTransportState{
+		TCPPorts:  sortedPortKeys(tcpPorts),
+		QUICPorts: sortedPortKeys(quicPorts),
+	}
+}
+
+func sortedPortKeys(values map[int]struct{}) []int {
+	if len(values) == 0 {
+		return nil
+	}
+	result := make([]int, 0, len(values))
+	for port := range values {
+		result = append(result, port)
+	}
+	sort.Ints(result)
+	return result
+}
+
+func filterLocalAdvertisedListenerAddrs(addrs []multiaddr.Multiaddr, tcpPort int, udpPort int) []string {
+	if len(addrs) == 0 {
+		return nil
+	}
+	result := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		if shouldReplaceLocalListenerAddr(addr, tcpPort, udpPort) {
+			result = append(result, addr.String())
+		}
+	}
+	sort.Strings(result)
+	return result
+}
+
+func diffStringSets(current []string, previous []string) (added []string, removed []string) {
+	currentSet := make(map[string]struct{}, len(current))
+	previousSet := make(map[string]struct{}, len(previous))
+
+	for _, item := range current {
+		currentSet[item] = struct{}{}
+	}
+	for _, item := range previous {
+		previousSet[item] = struct{}{}
+	}
+
+	for _, item := range current {
+		if _, ok := previousSet[item]; !ok {
+			added = append(added, item)
+		}
+	}
+	for _, item := range previous {
+		if _, ok := currentSet[item]; !ok {
+			removed = append(removed, item)
+		}
+	}
+
+	sort.Strings(added)
+	sort.Strings(removed)
+	return added, removed
 }
 
 // containsAddr 检查地址列表中是否已包含指定地址
