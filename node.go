@@ -20,6 +20,7 @@ import (
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -336,7 +337,7 @@ type MobileNode struct {
 }
 
 const directPathTraceTTL = 2 * time.Minute
-const enableDirectPathDiagnostics = true
+const enableDirectPathDiagnostics = false
 
 func directPathLogf(format string, args ...any) {
 	if !enableDirectPathDiagnostics {
@@ -429,7 +430,7 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 		t.node.lastHolePunchSuccess = hpEvt.Success
 		t.node.lastHolePunchAtUnix = evt.Timestamp
 		if hpEvt.Success {
-			t.node.emitPathEventAsync("holepunch_success", 300*time.Millisecond)
+			t.node.emitTransportStateAsync("", "connected", "none", "", "holepunch_success")
 		}
 	case holepunch.DirectDialEvtT:
 		directEvt, ok := evt.Evt.(*holepunch.DirectDialEvt)
@@ -447,7 +448,7 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 			formatMultiaddrs(t.node.h.Peerstore().Addrs(evt.Remote)),
 		)
 		if directEvt.Success {
-			t.node.emitPathEventAsync("direct_dial_success", 300*time.Millisecond)
+			t.node.emitTransportStateAsync("", "connected", "none", "", "direct_dial_success")
 		}
 	case holepunch.ProtocolErrorEvtT:
 		protocolEvt, ok := evt.Evt.(*holepunch.ProtocolErrorEvt)
@@ -462,12 +463,17 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 type PathEvent struct {
 	Type                string `json:"type"`
 	TargetPeerID        string `json:"targetPeerId"`
+	NetworkStatus       string `json:"networkStatus"`
+	Connected           bool   `json:"connected"`
 	PrimaryPath         string `json:"primaryPath"`
 	PathTruth           string `json:"pathTruth"`
+	ActivePath          string `json:"activePath"`
 	RemoteAddr          string `json:"remoteAddr"`
 	AvailablePathMask   int    `json:"availablePathMask"`
 	RelayConnectedness  string `json:"relayConnectedness"`
 	TargetConnectedness string `json:"targetConnectedness"`
+	Issue               string `json:"connectionIssue"`
+	IssueDetail         string `json:"connectionIssueDetail"`
 	Source              string `json:"source"`
 	Trigger             string `json:"trigger"`
 	EventAtUnix         int64  `json:"eventAtUnix"`
@@ -485,6 +491,43 @@ func pathTruthFromPrimaryPath(primary string) string {
 		return "relay"
 	default:
 		return "none"
+	}
+}
+
+func activePathFromPrimaryPath(primary string) string {
+	switch primary {
+	case "direct_lan":
+		return "lan"
+	case "direct_holepunch":
+		return "holepunch"
+	case "direct_public":
+		return "publicDirect"
+	case "relay":
+		return "relay"
+	default:
+		return "none"
+	}
+}
+
+func classifyTransportIssue(err error) (issue string, detail string) {
+	if err == nil {
+		return "none", ""
+	}
+
+	errStr := err.Error()
+	lower := strings.ToLower(errStr)
+
+	switch {
+	case strings.Contains(errStr, "NO_RESERVATION"):
+		return "nasOffline", "no_reservation"
+	case strings.Contains(lower, "rate limit"):
+		return "relayUnavailable", "rate_limit"
+	case strings.Contains(lower, "目标节点不可达"):
+		return "targetUnavailable", "target_unreachable"
+	case strings.Contains(lower, "连接中继失败"):
+		return "relayUnavailable", "relay_connect_failed"
+	default:
+		return "unknown", "connect_failed"
 	}
 }
 
@@ -512,80 +555,70 @@ func (n *MobileNode) shouldObservePathForPeer(peerID peer.ID) bool {
 	return peerID == n.targetPeer.ID || peerID == n.relayPeer.ID
 }
 
-func (n *MobileNode) emitPathEventAsync(trigger string, delay time.Duration) {
+func (n *MobileNode) emitTransportStateAsync(targetPeerID string, networkStatus string, issue string, issueDetail string, trigger string) {
 	if n == nil {
 		return
 	}
-	go func() {
-		if delay > 0 {
-			time.Sleep(delay)
-		}
 
-		info := n.GetConnectionInfo()
-		if info == nil || info.TargetPeerID == "" {
+	go func() {
+		n.mu.RLock()
+		handler := n.msgHandler
+		if handler == nil {
+			n.mu.RUnlock()
+			return
+		}
+		info := n.getConnectionInfoLocked()
+		n.mu.RUnlock()
+
+		if info == nil {
 			return
 		}
 
+		resolvedTargetID := strings.TrimSpace(targetPeerID)
+		if resolvedTargetID == "" {
+			resolvedTargetID = info.TargetPeerID
+		}
+
+		primaryPath := info.PrimaryPath
+		if primaryPath == "" || primaryPath == "disconnected" {
+			primaryPath = "disconnected"
+		}
+
 		event := PathEvent{
-			TargetPeerID:        info.TargetPeerID,
-			PrimaryPath:         info.PrimaryPath,
-			PathTruth:           pathTruthFromPrimaryPath(info.PrimaryPath),
+			Type:                "transport_state",
+			TargetPeerID:        resolvedTargetID,
+			NetworkStatus:       networkStatus,
+			Connected:           networkStatus == "connected",
+			PrimaryPath:         primaryPath,
+			PathTruth:           pathTruthFromPrimaryPath(primaryPath),
+			ActivePath:          activePathFromPrimaryPath(primaryPath),
 			RemoteAddr:          info.RemoteAddr,
 			AvailablePathMask:   info.AvailablePathMask,
 			RelayConnectedness:  info.RelayConnectedness,
 			TargetConnectedness: info.TargetConnectedness,
+			Issue:               issue,
+			IssueDetail:         issueDetail,
 			Source:              info.DirectPathSource,
 			Trigger:             trigger,
 			EventAtUnix:         time.Now().UnixMilli(),
 		}
-
-		n.mu.Lock()
-		handler := n.msgHandler
-		prevTargetID := n.lastPathEventTargetID
-		prevPrimary := n.lastPathEventPrimary
-		prevRemote := n.lastPathEventRemote
-		if handler == nil {
-			n.mu.Unlock()
-			return
+		if event.Source == "" {
+			event.Source = "unknown"
 		}
-		if prevTargetID == event.TargetPeerID &&
-			prevPrimary == event.PrimaryPath &&
-			prevRemote == event.RemoteAddr {
-			n.mu.Unlock()
-			return
-		}
-
-		event.Type = "path_observed"
-		if prevTargetID == event.TargetPeerID {
-			prevRank := pathRank(prevPrimary)
-			currRank := pathRank(event.PrimaryPath)
-			switch {
-			case currRank > prevRank:
-				event.Type = "path_upgraded"
-			case currRank < prevRank:
-				event.Type = "path_downgraded"
-			}
-		}
-
-		n.lastPathEventTargetID = event.TargetPeerID
-		n.lastPathEventPrimary = event.PrimaryPath
-		n.lastPathEventRemote = event.RemoteAddr
-		n.mu.Unlock()
 
 		payload, err := json.Marshal(event)
 		if err != nil {
-			directPathLogf("emit path event failed marshal trigger=%s err=%v", trigger, err)
+			directPathLogf("emit transport state failed marshal trigger=%s err=%v", trigger, err)
 			return
 		}
 		directPathLogf(
-			"emit path event type=%s trigger=%s target=%s primary=%s source=%s remote=%s mask=%d",
-			event.Type,
+			"emit transport state status=%s trigger=%s target=%s path=%s issue=%s detail=%s",
+			event.NetworkStatus,
 			event.Trigger,
 			event.TargetPeerID,
 			event.PrimaryPath,
-			event.Source,
-			event.RemoteAddr,
-			event.AvailablePathMask,
+			event.Issue,
+			event.IssueDetail,
 		)
 		handler.OnMessage(ProtocolPathEvent, string(payload))
 	}()
@@ -830,6 +863,9 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	for _, addr := range n.h.Addrs() {
 		fmt.Printf("节点监听地址: %s\n", addr.String())
 	}
+
+	n.registerNetworkDiagnostics()
+	n.registerEventBusDiagnostics()
 
 	fmt.Printf("=== 协议检查开始 ===\n")
 	protocols := n.h.Mux().Protocols()
@@ -1146,6 +1182,205 @@ func formatConnRemotes(conns []network.Conn) string {
 	return "[" + strings.Join(remotes, ", ") + "]"
 }
 
+func connDirectionToString(dir network.Direction) string {
+	switch dir {
+	case network.DirInbound:
+		return "inbound"
+	case network.DirOutbound:
+		return "outbound"
+	default:
+		return "unknown"
+	}
+}
+
+func classifyConnRemote(addr multiaddr.Multiaddr) string {
+	if addr == nil {
+		return "unknown"
+	}
+	remote := addr.String()
+	if strings.Contains(remote, "p2p-circuit") {
+		return "relay"
+	}
+	if ip, err := manet.ToIP(addr); err == nil {
+		if ip.IsPrivate() {
+			return "direct_lan"
+		}
+		return "direct_public"
+	}
+	return "direct_unknown"
+}
+
+func describeConn(conn network.Conn) string {
+	if conn == nil {
+		return "conn=nil"
+	}
+	localAddr := ""
+	remoteAddr := ""
+	if conn.LocalMultiaddr() != nil {
+		localAddr = conn.LocalMultiaddr().String()
+	}
+	if conn.RemoteMultiaddr() != nil {
+		remoteAddr = conn.RemoteMultiaddr().String()
+	}
+	return fmt.Sprintf(
+		"peer=%s dir=%s class=%s local=%s remote=%s",
+		conn.RemotePeer(),
+		connDirectionToString(conn.Stat().Direction),
+		classifyConnRemote(conn.RemoteMultiaddr()),
+		localAddr,
+		remoteAddr,
+	)
+}
+
+func (n *MobileNode) logObservedPeerConnChange(event string, conn network.Conn) {
+	if n == nil || conn == nil {
+		return
+	}
+
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	if n.h == nil {
+		return
+	}
+
+	peerID := conn.RemotePeer()
+	isTarget := n.targetPeer.ID != "" && peerID == n.targetPeer.ID
+	isRelay := n.relayPeer.ID != "" && peerID == n.relayPeer.ID
+	if !isTarget && !isRelay {
+		return
+	}
+
+	role := "target"
+	if isRelay {
+		role = "relay"
+	}
+
+	fmt.Printf(
+		"[ConnWatch] event=%s role=%s %s summary=%s\n",
+		event,
+		role,
+		describeConn(conn),
+		n.connectionDebugSummaryLocked(),
+	)
+}
+
+func (n *MobileNode) registerNetworkDiagnostics() {
+	if n == nil || n.h == nil || n.h.Network() == nil {
+		return
+	}
+
+	n.h.Network().Notify(&network.NotifyBundle{
+		ConnectedF: func(_ network.Network, conn network.Conn) {
+			// libp2p 可能在 Connect 流程内部同步触发该回调。
+			// 这里如果直接取 n.mu 的读锁，可能与 doConnect 持有的写锁相互阻塞。
+			// 诊断日志不应影响连接流程，因此异步输出。
+			go n.logObservedPeerConnChange("connected", conn)
+		},
+		DisconnectedF: func(_ network.Network, conn network.Conn) {
+			go n.logObservedPeerConnChange("disconnected", conn)
+		},
+	})
+}
+
+func (n *MobileNode) registerEventBusDiagnostics() {
+	if n == nil || n.h == nil {
+		return
+	}
+
+	bus := n.h.EventBus()
+	if bus == nil {
+		return
+	}
+
+	sub, err := bus.Subscribe([]any{
+		new(event.EvtPeerIdentificationCompleted),
+		new(event.EvtPeerIdentificationFailed),
+		new(event.EvtLocalAddressesUpdated),
+	})
+	if err != nil {
+		fmt.Printf("[EventBusDiag] subscribe failed: %v\n", err)
+		return
+	}
+
+	go func() {
+		defer sub.Close()
+		for {
+			select {
+			case <-n.ctx.Done():
+				return
+			case raw, ok := <-sub.Out():
+				if !ok {
+					return
+				}
+				switch evt := raw.(type) {
+				case event.EvtPeerIdentificationCompleted:
+					remote := ""
+					if evt.Conn != nil && evt.Conn.RemoteMultiaddr() != nil {
+						remote = evt.Conn.RemoteMultiaddr().String()
+					}
+					fmt.Printf(
+						"[EventBusDiag] identify_completed peer=%s remote=%s observed=%s listenAddrs=%s protocols=%d agent=%s protocolVersion=%s\n",
+						evt.Peer,
+						remote,
+						formatObservedAddr(evt.ObservedAddr),
+						formatMultiaddrs(evt.ListenAddrs),
+						len(evt.Protocols),
+						evt.AgentVersion,
+						evt.ProtocolVersion,
+					)
+				case event.EvtPeerIdentificationFailed:
+					fmt.Printf("[EventBusDiag] identify_failed peer=%s reason=%v\n", evt.Peer, evt.Reason)
+				case event.EvtLocalAddressesUpdated:
+					fmt.Printf(
+						"[EventBusDiag] local_addrs_updated diffs=%t current=%s removed=%s\n",
+						evt.Diffs,
+						formatUpdatedAddresses(evt.Current),
+						formatUpdatedAddresses(evt.Removed),
+					)
+				}
+			}
+		}
+	}()
+}
+
+func formatObservedAddr(addr multiaddr.Multiaddr) string {
+	if addr == nil {
+		return ""
+	}
+	return addr.String()
+}
+
+func formatUpdatedAddresses(addrs []event.UpdatedAddress) string {
+	if len(addrs) == 0 {
+		return "[]"
+	}
+	parts := make([]string, 0, len(addrs))
+	for _, item := range addrs {
+		if item.Address == nil {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s(%s)", item.Address.String(), addrActionToString(item.Action)))
+	}
+	if len(parts) == 0 {
+		return "[]"
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func addrActionToString(action event.AddrAction) string {
+	switch action {
+	case event.Added:
+		return "added"
+	case event.Maintained:
+		return "maintained"
+	case event.Removed:
+		return "removed"
+	default:
+		return "unknown"
+	}
+}
+
 func (n *MobileNode) logLocalAddrDiagnosticsLocked(trace string, stage string) {
 	if n == nil || n.h == nil || n.h.Network() == nil {
 		logConnectTrace(trace, "local addr diag[%s]: host unavailable", stage)
@@ -1254,46 +1489,16 @@ func (n *MobileNode) logConnectionSnapshot(prefix string) {
 	fmt.Printf("%s %s\n", prefix, n.connectionDebugSummaryLocked())
 }
 
-// GetConnectionInfo 获取当前与目标节点的连接信息
-// 用于判断是 LAN 直连、打洞直连还是中继连接
-func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
-	defer func() {
-		if r := recover(); r != nil {
-			logRecoveredPanic("GetConnectionInfo", r)
-			info = &ConnectionInfo{
-				Type:                "disconnected",
-				PrimaryPath:         "disconnected",
-				DirectPathSource:    "unknown",
-				Connectedness:       "NotConnected",
-				RelayConnectedness:  "NotConnected",
-				TargetConnectedness: "NotConnected",
-				DebugSummary:        fmt.Sprintf("panic: %v", r),
-			}
-		}
-	}()
-	// defer func() {
-	// 	if !enableDirectPathDiagnostics || info == nil {
-	// 		return
-	// 	}
-	// 	directPathLogf(
-	// 		"bridge_return target=%s type=%s primary=%s source=%s remote=%s mask=%d connectedness=%s relay=%s targetConn=%s hpSuccess=%t directSuccess=%t",
-	// 		info.TargetPeerID,
-	// 		info.Type,
-	// 		info.PrimaryPath,
-	// 		info.DirectPathSource,
-	// 		info.RemoteAddr,
-	// 		info.AvailablePathMask,
-	// 		info.Connectedness,
-	// 		info.RelayConnectedness,
-	// 		info.TargetConnectedness,
-	// 		info.LastHolePunchSuccess,
-	// 		info.LastDirectDialSuccess,
-	// 	)
-	// }()
-	n.mu.RLock()
-	defer n.mu.RUnlock()
+// LogTargetConnSnapshot 输出当前目标 peer 连接快照，供 Flutter 心跳前后诊断使用。
+func (n *MobileNode) LogTargetConnSnapshot(prefix string) {
+	if strings.TrimSpace(prefix) == "" {
+		prefix = "[TargetConnSnapshot]"
+	}
+	n.logConnectionSnapshot(prefix)
+}
 
-	info = &ConnectionInfo{
+func (n *MobileNode) getConnectionInfoLocked() *ConnectionInfo {
+	info := &ConnectionInfo{
 		Type:                "disconnected",
 		PrimaryPath:         "disconnected",
 		DirectPathSource:    "unknown",
@@ -1429,6 +1634,28 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 	)
 	logger.Debugf("[GetConnectionInfo] 类型: %s, 远端: %s", info.Type, info.RemoteAddr)
 	return info
+}
+
+// GetConnectionInfo 获取当前与目标节点的连接信息
+// 用于判断是 LAN 直连、打洞直连还是中继连接
+func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
+	defer func() {
+		if r := recover(); r != nil {
+			logRecoveredPanic("GetConnectionInfo", r)
+			info = &ConnectionInfo{
+				Type:                "disconnected",
+				PrimaryPath:         "disconnected",
+				DirectPathSource:    "unknown",
+				Connectedness:       "NotConnected",
+				RelayConnectedness:  "NotConnected",
+				TargetConnectedness: "NotConnected",
+				DebugSummary:        fmt.Sprintf("panic: %v", r),
+			}
+		}
+	}()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.getConnectionInfoLocked()
 }
 
 // StartProxy 会启动本地HTTP代理服务器.
@@ -1752,6 +1979,7 @@ func (n *MobileNode) startRelayRenewal() {
 					// 达到最大重试次数，停止续订
 					if failCount >= maxRetries {
 						fmt.Println("[续订] 连续失败次数过多，停止自动续订，等待下次 ConnectToRelay")
+						n.emitTransportStateAsync("", "disconnected", "relayUnavailable", "renewal_retry_exhausted", "relay_renewal_exhausted")
 						return
 					}
 
@@ -1797,9 +2025,14 @@ func (n *MobileNode) DisconnectRelay() {
 
 	trace := n.nextConnectTraceLocked()
 	logConnectTrace(trace, "断开中继连接（切换到 LAN 模式）...")
+	targetPeerID := ""
+	if n.targetPeer.ID != "" {
+		targetPeerID = n.targetPeer.ID.String()
+	}
 	n.releaseRelayReservation(trace)
 	n.clearDirectPathTraceLocked()
 	logConnectTrace(trace, "中继已断开，续订已停止")
+	n.emitTransportStateAsync(targetPeerID, "disconnected", "none", "", "disconnect_relay")
 }
 
 // Stop stops the node and proxy.
@@ -1874,6 +2107,7 @@ func (n *MobileNode) DisconnectTarget() (err error) {
 
 	trace := n.nextConnectTraceLocked()
 	targetPeerID := n.targetPeer.ID
+	targetPeerIDStr := targetPeerID.String()
 	logConnectTrace(trace, "DisconnectTarget: 断开 target=%s", targetPeerID)
 
 	n.forceDisconnectPeer(targetPeerID, trace)
@@ -1883,6 +2117,7 @@ func (n *MobileNode) DisconnectTarget() (err error) {
 	n.targetPeer = peer.AddrInfo{}
 
 	logConnectTrace(trace, "DisconnectTarget: 完成 target=%s", targetPeerID)
+	n.emitTransportStateAsync(targetPeerIDStr, "disconnected", "none", "", "disconnect_target")
 	return nil
 }
 
@@ -2011,10 +2246,25 @@ func parseRelayAddrInfo(relayAddr string) (peer.AddrInfo, error) {
 // ① ClosePeer(中继) → Connect(中继)  → 中继连通了吗？
 // ② Reserve(中继)                     → 中继通道可用吗？
 // ③ Connect(NAS)                      → NAS 通过中继可达吗？
-func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (bool, error) {
+func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (ok bool, err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	trace := n.nextConnectTraceLocked()
+	initialStatus := "connecting"
+	if force {
+		initialStatus = "reconnecting"
+	}
+	n.emitTransportStateAsync(nasPeerID, initialStatus, "none", "", "connect_start")
+	defer func() {
+		if err != nil {
+			issue, detail := classifyTransportIssue(err)
+			n.emitTransportStateAsync(nasPeerID, "disconnected", issue, detail, "connect_failed")
+			return
+		}
+		if ok {
+			n.emitTransportStateAsync(nasPeerID, "connected", "none", "", "connect_complete")
+		}
+	}()
 
 	if n.h == nil {
 		logConnectTrace(trace, "开始失败: 节点未启动")
@@ -2152,7 +2402,6 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 
 	n.logLocalAddrDiagnosticsLocked(trace, "do_connect_complete")
 	logConnectTrace(trace, "完成 snapshot=%s", n.connectionDebugSummaryLocked())
-	n.emitPathEventAsync("connect_complete", 100*time.Millisecond)
 	return true, nil
 }
 
@@ -2264,6 +2513,9 @@ func init() {
 	log.SetLogLevel("p2p-holepunch", "debug")
 	log.SetLogLevel("p2p-circuit", "debug")
 	log.SetLogLevel("autonat", "debug")
+	log.SetLogLevel("net/identify", "debug")
+	log.SetLogLevel("p2p/protocol/identify", "debug")
+	log.SetLogLevel("identify", "debug")
 }
 
 // ============================================================================
