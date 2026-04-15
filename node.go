@@ -26,7 +26,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/protocol"
-	"github.com/pion/stun"
 	"github.com/wlynxg/anet"
 
 	_ "github.com/libp2p/go-libp2p/p2p/host/autonat/pb"
@@ -64,7 +63,7 @@ var logger = log.Logger("nasapp")
 const relayReconnectCooldown = 3 * time.Second
 const peerDisconnectTimeout = 5 * time.Second
 const peerDisconnectPollInterval = 100 * time.Millisecond
-const quicListenerRestoreAttempts = 3
+const quicListenerRestoreAttempts = 2
 const quicListenerRestoreRetryDelay = 300 * time.Millisecond
 
 // ============================================================================
@@ -72,13 +71,6 @@ const quicListenerRestoreRetryDelay = 300 * time.Millisecond
 // ============================================================================
 
 var (
-	// STUN 探测结果 (IP:Port，最准确，用于 UDP/QUIC)
-	stunIP   string
-	stunPort int
-
-	// HTTP 探测结果 (只有 IP，兜底)
-	httpIP string
-
 	// 当前网络环境下可广播的单个 LAN IPv4 地址（由 anet 维护）
 	currentLANIP string
 
@@ -92,15 +84,6 @@ func SetAddrsFactoryLogEnabled(enabled bool) {
 	publicAddrMu.Lock()
 	enableAddrsFactoryLog = enabled
 	publicAddrMu.Unlock()
-}
-
-func clearPublicAddrCache() {
-	publicAddrMu.Lock()
-	stunIP = ""
-	stunPort = 0
-	httpIP = ""
-	publicAddrMu.Unlock()
-	fmt.Println("已清空公网地址缓存")
 }
 
 func setCurrentLANIP(localIP string) {
@@ -288,6 +271,20 @@ func buildTargetRelayAddrs(relayInfo peer.AddrInfo, targetPeerID peer.ID) ([]mul
 	return result, nil
 }
 
+func multiaddrsToStrings(addrs []multiaddr.Multiaddr) []string {
+	if len(addrs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		if addr == nil {
+			continue
+		}
+		out = append(out, addr.String())
+	}
+	return out
+}
+
 // ============================================================================
 // 核心结构体
 // ============================================================================
@@ -299,16 +296,13 @@ type MessageHandler interface {
 
 // MobileNode manages the libp2p host and proxy server.
 type MobileNode struct {
-	h           host.Host //主机实例
-	ctx         context.Context
-	cancel      context.CancelFunc
-	proxySrv    *http.Server        //代理服务器实例
-	targetPeer  peer.AddrInfo       //目标节点信息
-	relayReserv *client.Reservation // 中继预留引用
-	relayPeer   peer.AddrInfo       // 当前连接的中继节点信息
-	mu          sync.RWMutex        // 读写锁提升并发性能
-	renewCtx    context.Context     // 续订协程的 context
-	renewCancel context.CancelFunc  // 续订协程取消函数
+	h          host.Host //主机实例
+	ctx        context.Context
+	cancel     context.CancelFunc
+	proxySrv   *http.Server  //代理服务器实例
+	targetPeer peer.AddrInfo //目标节点信息
+	relayPeer  peer.AddrInfo // 当前连接的中继节点信息
+	mu         sync.RWMutex  // 读写锁提升并发性能
 
 	// 消息回调处理器
 	msgHandler MessageHandler
@@ -932,9 +926,68 @@ func (n *MobileNode) ReconnectToRelay(relayAddr string, nasPeerID string) (err e
 }
 
 // ClearPublicAddrCache 保留给旧桥接层兼容。
-// 当前不再将 STUN/HTTP 探测结果注入 AddrsFactory，因此清空该缓存不会影响地址广播。
 func (n *MobileNode) ClearPublicAddrCache() {
-	clearPublicAddrCache()
+	fmt.Println("ClearPublicAddrCache: no-op")
+}
+
+func (n *MobileNode) refreshListenAddrsOnlyLocked(trace string, beforeLANIP string, localIP string) error {
+	beforeAdvertised := n.h.Addrs()
+	beforeLocalAdvertised := filterLocalAdvertisedListenerAddrs(beforeAdvertised, n.tcpPort, n.udpPort)
+
+	fmt.Printf("[RefreshListenAddrs] anet 当前内网 IP: %s\n", localIP)
+	fmt.Printf("[RefreshListenAddrs] 旧 LAN IP: %s\n", beforeLANIP)
+	fmt.Printf("[RefreshListenAddrs] 新 LAN IP: %s\n", getCurrentLANIP())
+
+	currentAddrs := n.h.Network().ListenAddresses()
+	fmt.Printf("[RefreshListenAddrs] 当前监听地址: %v\n", currentAddrs)
+	fmt.Printf(
+		"[RefreshListenAddrs] 准备同步真实监听集合与地址广播；当前监听地址数量: %d\n",
+		len(currentAddrs),
+	)
+	for i, addr := range currentAddrs {
+		fmt.Printf("[RefreshListenAddrs] 监听[%d]: %s\n", i, addr.String())
+	}
+	listenerState := getListenerTransportState(currentAddrs, n.h, n.tcpPort, n.udpPort)
+	fmt.Printf("[RefreshListenAddrs] 当前监听快照: %s\n", listenerState.DebugString())
+	n.logLocalAddrDiagnosticsLocked(trace, "before_listener_soft_reset")
+
+	if err := n.refreshConcreteLANListenersLocked(trace, beforeLANIP, localIP); err != nil {
+		fmt.Printf("[RefreshListenAddrs] listener soft reset 失败: %v\n", err)
+	}
+	n.logLocalAddrDiagnosticsLocked(trace, "after_listener_soft_reset")
+
+	afterAdvertised := n.h.Addrs()
+	afterLocalAdvertised := filterLocalAdvertisedListenerAddrs(afterAdvertised, n.tcpPort, n.udpPort)
+	addedLocal, removedLocal := diffStringSets(afterLocalAdvertised, beforeLocalAdvertised)
+	fmt.Printf("[RefreshListenAddrs] 刷新前本地广播地址: %v\n", beforeLocalAdvertised)
+	fmt.Printf("[RefreshListenAddrs] 刷新后本地广播地址: %v\n", afterLocalAdvertised)
+	fmt.Printf("[RefreshListenAddrs] 新增的本地广播地址: %v\n", addedLocal)
+	fmt.Printf("[RefreshListenAddrs] 被清理的旧本地广播地址: %v\n", removedLocal)
+	fmt.Printf("[RefreshListenAddrs] 刷新后完整广播地址: %s\n", formatMultiaddrs(afterAdvertised))
+	n.logLocalAddrDiagnosticsLocked(trace, "after_refresh_complete")
+	return nil
+}
+
+func (n *MobileNode) resetConnectionsForNetworkChangeLocked(trace string) {
+	if n.targetPeer.ID != "" {
+		fmt.Printf("[RefreshListenAddrs] 清理目标旧状态: peer=%s peerstore=%s\n",
+			n.targetPeer.ID,
+			formatMultiaddrs(n.h.Peerstore().Addrs(n.targetPeer.ID)),
+		)
+		n.forceDisconnectPeer(n.targetPeer.ID, trace)
+		n.waitForPeerDisconnected(n.targetPeer.ID, trace, peerDisconnectTimeout)
+		n.clearPeerBackoff(n.targetPeer.ID)
+		n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
+	}
+	if n.relayPeer.ID != "" {
+		fmt.Printf("[RefreshListenAddrs] 清理中继旧状态: peer=%s peerstore=%s\n",
+			n.relayPeer.ID,
+			formatMultiaddrs(n.h.Peerstore().Addrs(n.relayPeer.ID)),
+		)
+		n.forceDisconnectPeer(n.relayPeer.ID, trace)
+		n.waitForPeerDisconnected(n.relayPeer.ID, trace, peerDisconnectTimeout)
+		n.clearPeerBackoff(n.relayPeer.ID)
+	}
 }
 
 // IsConnected 检查是否已连接到目标节点
@@ -979,66 +1032,12 @@ func (n *MobileNode) RefreshListenAddrs() (err error) {
 	}
 
 	beforeLANIP := getCurrentLANIP()
-	beforeAdvertised := n.h.Addrs()
-	beforeLocalAdvertised := filterLocalAdvertisedListenerAddrs(beforeAdvertised, n.tcpPort, n.udpPort)
-
-	// 获取当前内网 IP
 	localIP := getCurrentLANIPFromAnet()
 	setCurrentLANIP(localIP)
-	fmt.Printf("[RefreshListenAddrs] anet 当前内网 IP: %s\n", localIP)
-	fmt.Printf("[RefreshListenAddrs] 旧 LAN IP: %s\n", beforeLANIP)
-	fmt.Printf("[RefreshListenAddrs] 新 LAN IP: %s\n", getCurrentLANIP())
-
-	// 获取当前已监听的地址
-	currentAddrs := n.h.Network().ListenAddresses()
-	fmt.Printf("[RefreshListenAddrs] 当前监听地址: %v\n", currentAddrs)
-	fmt.Printf(
-		"[RefreshListenAddrs] 准备同步真实监听集合与地址广播；当前监听地址数量: %d\n",
-		len(currentAddrs),
-	)
-	for i, addr := range currentAddrs {
-		fmt.Printf("[RefreshListenAddrs] 监听[%d]: %s\n", i, addr.String())
+	if err := n.refreshListenAddrsOnlyLocked("refresh_listen_addrs", beforeLANIP, localIP); err != nil {
+		return err
 	}
-	listenerState := getListenerTransportState(currentAddrs, n.h, n.tcpPort, n.udpPort)
-	fmt.Printf("[RefreshListenAddrs] 当前监听快照: %s\n", listenerState.DebugString())
-	n.logLocalAddrDiagnosticsLocked("refresh_listen_addrs", "before_listener_soft_reset")
-
-	if err := n.refreshConcreteLANListenersLocked("refresh_listen_addrs", beforeLANIP, localIP); err != nil {
-		fmt.Printf("[RefreshListenAddrs] listener soft reset 失败: %v\n", err)
-	}
-	n.logLocalAddrDiagnosticsLocked("refresh_listen_addrs", "after_listener_soft_reset")
-
-	// 清理网络切换前的地址与拨号状态，让下一轮重连基于新网络重新学习。
-	if n.targetPeer.ID != "" {
-		fmt.Printf("[RefreshListenAddrs] 清理目标旧状态: peer=%s peerstore=%s\n",
-			n.targetPeer.ID,
-			formatMultiaddrs(n.h.Peerstore().Addrs(n.targetPeer.ID)),
-		)
-		n.forceDisconnectPeer(n.targetPeer.ID, "refresh_listen_addrs")
-		n.waitForPeerDisconnected(n.targetPeer.ID, "refresh_listen_addrs", peerDisconnectTimeout)
-		n.clearPeerBackoff(n.targetPeer.ID)
-		n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
-	}
-	if n.relayPeer.ID != "" {
-		fmt.Printf("[RefreshListenAddrs] 清理中继旧状态: peer=%s peerstore=%s\n",
-			n.relayPeer.ID,
-			formatMultiaddrs(n.h.Peerstore().Addrs(n.relayPeer.ID)),
-		)
-		n.forceDisconnectPeer(n.relayPeer.ID, "refresh_listen_addrs")
-		n.waitForPeerDisconnected(n.relayPeer.ID, "refresh_listen_addrs", peerDisconnectTimeout)
-		n.clearPeerBackoff(n.relayPeer.ID)
-		n.relayReserv = nil
-	}
-
-	afterAdvertised := n.h.Addrs()
-	afterLocalAdvertised := filterLocalAdvertisedListenerAddrs(afterAdvertised, n.tcpPort, n.udpPort)
-	addedLocal, removedLocal := diffStringSets(afterLocalAdvertised, beforeLocalAdvertised)
-	fmt.Printf("[RefreshListenAddrs] 刷新前本地广播地址: %v\n", beforeLocalAdvertised)
-	fmt.Printf("[RefreshListenAddrs] 刷新后本地广播地址: %v\n", afterLocalAdvertised)
-	fmt.Printf("[RefreshListenAddrs] 新增的本地广播地址: %v\n", addedLocal)
-	fmt.Printf("[RefreshListenAddrs] 被清理的旧本地广播地址: %v\n", removedLocal)
-	fmt.Printf("[RefreshListenAddrs] 刷新后完整广播地址: %s\n", formatMultiaddrs(afterAdvertised))
-	n.logLocalAddrDiagnosticsLocked("refresh_listen_addrs", "after_refresh_complete")
+	n.resetConnectionsForNetworkChangeLocked("refresh_listen_addrs")
 
 	return nil
 }
@@ -1239,7 +1238,6 @@ func (n *MobileNode) logObservedPeerConnChange(event string, conn network.Conn) 
 
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-
 	if n.h == nil {
 		return
 	}
@@ -1896,125 +1894,15 @@ func (n *MobileNode) reconnectTargetForProxy(targetPeerID string) error {
 
 // releaseRelayReservation 释放中继预留
 func (n *MobileNode) releaseRelayReservation(trace string) {
-	// 先停止续订协程
-	n.stopRelayRenewal()
-
-	if n.relayReserv != nil && n.h != nil {
-		logConnectTrace(trace, "正在释放中继预留...")
-
-		// libp2p circuit v2的预留会在连接关闭时自动释放
-		// 我们主要需要断开与中继的连接
-		if n.relayPeer.ID != "" {
-			if err := n.h.Network().ClosePeer(n.relayPeer.ID); err != nil {
-				logConnectTrace(trace, "断开中继连接时出错: %v", err)
-			} else {
-				logConnectTrace(trace, "已断开中继连接: %s", n.relayPeer.ID)
-			}
+	if n.h != nil && n.relayPeer.ID != "" {
+		logConnectTrace(trace, "正在释放中继连接...")
+		if err := n.h.Network().ClosePeer(n.relayPeer.ID); err != nil {
+			logConnectTrace(trace, "断开中继连接时出错: %v", err)
+		} else {
+			logConnectTrace(trace, "已断开中继连接: %s", n.relayPeer.ID)
 		}
-
-		logConnectTrace(trace, "中继预留已清理")
-		n.relayReserv = nil
-		n.relayPeer = peer.AddrInfo{}
 	}
-}
-
-// startRelayRenewal 启动中继预留自动续订协程
-func (n *MobileNode) startRelayRenewal() {
-	// 先停止旧的续订协程
-	n.stopRelayRenewal()
-
-	n.renewCtx, n.renewCancel = context.WithCancel(n.ctx)
-
-	go func() {
-		failCount := 0           // 连续失败次数
-		retryDelay := 5          // 重试延迟（秒），指数退避
-		const maxRetries = 5     // 最大连续失败次数
-		const maxRetryDelay = 30 // 最大重试延迟（秒）
-
-		for {
-			n.mu.RLock()
-
-			reserv := n.relayReserv  // reserv是 client.Reserve()的返回值
-			relayInfo := n.relayPeer //中继信息
-			h := n.h                 //host
-			n.mu.RUnlock()
-
-			if reserv == nil || h == nil || relayInfo.ID == "" {
-				fmt.Println("[续订] 预留、主机或中继信息为空，退出续订协程")
-				return
-			}
-
-			// 计算续订时间：到期前 60 秒续订
-			renewAt := reserv.Expiration.Add(-60 * time.Second) //到期前60s的时间戳
-			waitDur := time.Until(renewAt)                      //距离到期前还有久
-
-			if waitDur <= 0 {
-				waitDur = 10 * time.Second // 已过期或即将过期，10秒后重试
-			}
-
-			fmt.Printf("[续订] 中继预留到期时间: %v, 将在 %v 后续订\n", reserv.Expiration.Format("15:04:05"), waitDur.Round(time.Second))
-
-			select {
-			case <-n.renewCtx.Done():
-				fmt.Println("[续订] 续订协程被取消")
-				return
-			case <-time.After(waitDur):
-				// 执行续订
-				fmt.Println("[续订] 开始续订中继预留...")
-
-				n.mu.Lock()
-				// 再次检查状态
-				if n.h == nil || n.relayPeer.ID == "" {
-					n.mu.Unlock()
-					fmt.Println("[续订] 主机或中继信息已清空，退出")
-					return
-				}
-
-				newReserv, err := client.Reserve(n.ctx, n.h, n.relayPeer)
-				if err != nil {
-					failCount++
-					fmt.Printf("[续订] 中继续订失败 (%d/%d): %v\n", failCount, maxRetries, err)
-					n.mu.Unlock()
-
-					// 达到最大重试次数，停止续订
-					if failCount >= maxRetries {
-						fmt.Println("[续订] 连续失败次数过多，停止自动续订，等待下次 ConnectToRelay")
-						n.emitTransportStateAsync("", "disconnected", "relayUnavailable", "renewal_retry_exhausted", "relay_renewal_exhausted")
-						return
-					}
-
-					// 指数退避重试
-					select {
-					case <-n.renewCtx.Done():
-						return
-					case <-time.After(time.Duration(retryDelay) * time.Second):
-						// 增加延迟，最大 30 秒
-						retryDelay = min(retryDelay*2, maxRetryDelay)
-						continue
-					}
-				}
-
-				// 续订成功，重置失败计数和延迟
-				failCount = 0
-				retryDelay = 5
-				n.relayReserv = newReserv
-				fmt.Printf("[续订] 中继续订成功，新到期时间: %v\n", newReserv.Expiration.Format("2006-01-02 15:04:05"))
-				n.mu.Unlock()
-			}
-		}
-	}()
-
-	fmt.Println("[续订] 自动续订协程已启动")
-}
-
-// stopRelayRenewal 停止中继预留续订协程
-func (n *MobileNode) stopRelayRenewal() {
-	if n.renewCancel != nil {
-		n.renewCancel()
-		n.renewCancel = nil
-		n.renewCtx = nil
-		fmt.Println("[续订] 续订协程已停止")
-	}
+	n.relayPeer = peer.AddrInfo{}
 }
 
 // DisconnectRelay 断开中继连接并停止自动续订（切换到 LAN 时调用）
@@ -2134,17 +2022,14 @@ func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
 		return
 	}
 
-	// 1. 先清 peerstore 中该节点的地址，阻止后台协程自动重连
-	n.h.Peerstore().ClearAddrs(peerID)
-
-	// 2. 逐条关闭所有连接（比 ClosePeer 更可控）
+	// 1. 逐条关闭所有连接（比 ClosePeer 更可控）
 	conns := netw.ConnsToPeer(peerID)
 	logConnectTrace(trace, "forceDisconnectPeer: start peer=%s connectedness=%s conns=%d", peerID, connectednessToString(netw.Connectedness(peerID)), len(conns))
 	for _, conn := range conns {
 		conn.Close()
 	}
 
-	// 3. 验证：如果还有残留连接（竞态），再关一次
+	// 2. 验证：如果还有残留连接（竞态），再关一次
 	remaining := netw.ConnsToPeer(peerID)
 	if len(remaining) > 0 {
 		logConnectTrace(trace, "forceDisconnectPeer: %s 残留连接 %d 条，二次清理", peerID, len(remaining))
@@ -2160,6 +2045,31 @@ func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
 	)
 }
 
+func (n *MobileNode) connectTargetWithAddrsLocked(trace string, stage string, targetPeerID peer.ID, addrs []multiaddr.Multiaddr, ttl time.Duration, timeout time.Duration) error {
+	if n == nil || n.h == nil {
+		return fmt.Errorf("节点未启动")
+	}
+	if targetPeerID == "" {
+		return fmt.Errorf("目标节点为空")
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("无可用地址")
+	}
+
+	targetPeerAddrInfo := peer.AddrInfo{ID: targetPeerID, Addrs: multiaddr.Unique(addrs)}
+	n.h.Peerstore().AddAddrs(targetPeerID, targetPeerAddrInfo.Addrs, ttl)
+	logConnectTrace(trace, "%s peerstore 地址: %s", stage, formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
+
+	connectCtx, connectCancel := context.WithTimeout(n.ctx, timeout)
+	defer connectCancel()
+
+	if err := n.h.Connect(connectCtx, targetPeerAddrInfo); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (n *MobileNode) connectTargetViaRelayLocked(trace string, relayInfo peer.AddrInfo, targetPeerID peer.ID, force bool) error {
 	if n == nil || n.h == nil {
 		return fmt.Errorf("节点未启动")
@@ -2168,15 +2078,15 @@ func (n *MobileNode) connectTargetViaRelayLocked(trace string, relayInfo peer.Ad
 		return fmt.Errorf("目标节点为空")
 	}
 
-	targetAddrs, err := buildTargetRelayAddrs(relayInfo, targetPeerID)
+	relayAddrs, err := buildTargetRelayAddrs(relayInfo, targetPeerID)
 	if err != nil {
 		logConnectTrace(trace, "构造目标中继地址失败: %v", err)
 		return err
 	}
 
-	targetPeerAddrInfo := peer.AddrInfo{ID: targetPeerID, Addrs: targetAddrs}
-	logConnectTrace(trace, "目标: %s, 候选地址: %d", targetPeerID, len(targetAddrs))
-	logConnectTrace(trace, "目标旧 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
+	oldPeerstoreAddrs := n.h.Peerstore().Addrs(targetPeerID)
+	logConnectTrace(trace, "目标: %s, source=relay 候选地址: %d", targetPeerID, len(relayAddrs))
+	logConnectTrace(trace, "目标旧 peerstore 地址: %s", formatMultiaddrs(oldPeerstoreAddrs))
 
 	if n.targetPeer.ID != "" {
 		if n.targetPeer.ID != targetPeerID {
@@ -2190,15 +2100,9 @@ func (n *MobileNode) connectTargetViaRelayLocked(trace string, relayInfo peer.Ad
 	n.clearDirectPathTraceForPeerLocked(targetPeerID)
 	n.clearPeerBackoff(targetPeerID)
 
-	n.targetPeer = targetPeerAddrInfo
-	n.h.Peerstore().ClearAddrs(targetPeerAddrInfo.ID)
-	n.h.Peerstore().AddAddrs(targetPeerAddrInfo.ID, targetPeerAddrInfo.Addrs, peerstore.PermanentAddrTTL)
-	logConnectTrace(trace, "目标写入后 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
+	n.targetPeer = peer.AddrInfo{ID: targetPeerID, Addrs: relayAddrs}
 
-	connectCtx, connectCancel := context.WithTimeout(n.ctx, 10*time.Second)
-	defer connectCancel()
-
-	if err := n.h.Connect(connectCtx, targetPeerAddrInfo); err != nil {
+	if err := n.connectTargetWithAddrsLocked(trace, "目标写入后", targetPeerID, relayAddrs, peerstore.PermanentAddrTTL, 10*time.Second); err != nil {
 		errStr := err.Error()
 		logConnectTrace(trace, "目标预热失败后的 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
 		logConnectTrace(trace, "目标预热失败 class=%s err=%v snapshot=%s", classifyStreamError(err), err, n.connectionDebugSummaryLocked())
@@ -2292,9 +2196,8 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		// 硬网络切换后，旧 target / relay 连接、旧 NAT 映射、旧 observed addr
 		// 都不再可信。先把 target 和 relay 一起断干净，再开始重建。
 		relayState := netw.Connectedness(relayInfo.ID)
-		reserveValid := n.relayReserv != nil && n.relayReserv.Expiration.After(time.Now())
-		logConnectTrace(trace, "强制模式：先清 target/relay 再重建 (relayConnectedness=%s, reserveValid=%v)",
-			connectednessToString(relayState), reserveValid)
+		logConnectTrace(trace, "强制模式：先清 target/relay 再重建 (relayConnectedness=%s)",
+			connectednessToString(relayState))
 
 		if n.targetPeer.ID != "" {
 			logConnectTrace(trace, "强制模式：清理旧 target=%s", n.targetPeer.ID)
@@ -2308,7 +2211,6 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		n.forceDisconnectPeer(relayInfo.ID, trace)
 		n.waitForPeerDisconnected(relayInfo.ID, trace, peerDisconnectTimeout)
 		n.clearPeerBackoff(relayInfo.ID)
-		n.relayReserv = nil // 网络变化后旧 reservation 一律作废
 
 		// time.Sleep(relayReconnectCooldown)
 
@@ -2325,7 +2227,6 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 			// 中继已断开，需要重连
 			logConnectTrace(trace, "中继已断开 (connectedness=%s)，重新连接...", connectednessToString(connectedness))
 			n.clearPeerBackoff(relayInfo.ID)
-			n.relayReserv = nil
 			if err := n.h.Connect(n.ctx, relayInfo); err != nil {
 				logConnectTrace(trace, "连接中继失败: %v", err)
 				return false, fmt.Errorf("连接中继失败: %v", err)
@@ -2336,47 +2237,7 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		}
 	}
 
-	// ======== 阶段 2：验证中继可用性（Reserve 作为探测） ========
-	logConnectTrace(trace, "阶段2 验证中继可用性")
-
-	// Reserve 成功 = 中继连接真的通了（不只是状态机显示 Connected）
-	// 只在预留为空或已过期时才重新 Reserve（避免不必要的 Reserve 消耗速率配额）
-	// 注意：阶段1 中，中继重建时已将 relayReserv 设为 nil，所以这里会自动触发
-	// needReserve := n.relayReserv == nil || n.relayReserv.Expiration.Before(time.Now())
-	// if needReserve {
-	// 	reservation, rerr := client.Reserve(n.ctx, n.h, relayInfo)
-	// 	if rerr != nil {
-	// 		// Reserve 失败说明中继连接实际不可用
-	// 		// 尝试一次：断开中继重连后再 Reserve
-	// 		logConnectTrace(trace, "Reserve 失败，尝试重连中继后再 Reserve: %v", rerr)
-	// 		n.forceDisconnectPeer(relayInfo.ID, trace)
-	// 		n.clearPeerBackoff(relayInfo.ID)
-	// 		n.relayReserv = nil
-	// 		logConnectTrace(trace, "Reserve 失败后等待 relay 清理旧连接: %v", relayReconnectCooldown)
-	// 		time.Sleep(relayReconnectCooldown)
-	// 		if err := n.h.Connect(n.ctx, relayInfo); err != nil {
-	// 			logConnectTrace(trace, "重连中继失败: %v", err)
-	// 			return false, fmt.Errorf("重连中继失败: %v", err)
-	// 		}
-	// 		// 重连后再尝试 Reserve
-	// 		reservation, rerr = client.Reserve(n.ctx, n.h, relayInfo)
-	// 		if rerr != nil {
-	// 			logConnectTrace(trace, "中继预留失败: %v", rerr)
-	// 			return false, fmt.Errorf("中继预留失败: %v", rerr)
-	// 		}
-	// 	}
-	// 	logConnectTrace(trace, "Reserve 成功，到期: %v", reservation.Expiration.Format("2006-01-02 15:04:05"))
-	// 	n.relayReserv = reservation
-	// } else {
-	// 	logConnectTrace(trace, "预留仍有效，到期: %v", n.relayReserv.Expiration.Format("2006-01-02 15:04:05"))
-	// }
-
-	// 更新中继信息（DCUtR 打洞依赖 relayPeer 信息来协调 holepunch）
 	n.relayPeer = relayInfo
-	// Reserve 和续订暂不启用
-	// if n.relayReserv != nil {
-	// 	n.startRelayRenewal()
-	// }
 
 	logConnectTrace(trace, "中继就绪 snapshot=%s", n.connectionDebugSummaryLocked())
 	n.logLocalAddrDiagnosticsLocked(trace, "relay_ready")
@@ -2516,152 +2377,6 @@ func init() {
 	log.SetLogLevel("net/identify", "debug")
 	log.SetLogLevel("p2p/protocol/identify", "debug")
 	log.SetLogLevel("identify", "debug")
-}
-
-// ============================================================================
-// 地址探测函数
-// ============================================================================
-
-// detectPublicAddresses 并行执行 STUN 和 HTTP 探测
-func detectPublicAddresses() {
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// STUN 探测（优先，能获取准确的 IP:Port）
-	go func() {
-		defer wg.Done()
-		ip, port := detectWithSTUN()
-		if ip != "" && port > 0 {
-			publicAddrMu.Lock()
-			stunIP = ip
-			stunPort = port
-			publicAddrMu.Unlock()
-			fmt.Printf("🎯 STUN 探测成功: %s:%d\n", ip, port)
-		}
-	}()
-
-	// HTTP 探测（兜底，只能获取 IP）
-	go func() {
-		defer wg.Done()
-		ip := detectWithHTTP()
-		if ip != "" {
-			publicAddrMu.Lock()
-			httpIP = ip
-			publicAddrMu.Unlock()
-			fmt.Printf("🌐 HTTP 探测成功: %s\n", ip)
-		}
-	}()
-
-	wg.Wait()
-	fmt.Println("公网地址探测完成")
-}
-
-// detectWithSTUN 使用 STUN 协议探测公网 IP:Port
-func detectWithSTUN() (string, int) {
-	// 公共 STUN 服务器列表
-	stunServers := []string{
-		"stun.l.google.com:19302",
-		"stun1.l.google.com:19302",
-		"stun.cloudflare.com:3478",
-		"stun.stunprotocol.org:3478",
-	}
-
-	for _, server := range stunServers {
-		ip, port, err := doSTUNRequest(server)
-		if err == nil && ip != "" && port > 0 {
-			return ip, port
-		}
-		fmt.Printf("STUN %s 失败: %v\n", server, err)
-	}
-	return "", 0
-}
-
-// doSTUNRequest 执行单个 STUN 请求
-func doSTUNRequest(serverAddr string) (string, int, error) {
-	// 创建 UDP 连接
-	conn, err := net.Dial("udp", serverAddr)
-	if err != nil {
-		return "", 0, fmt.Errorf("连接失败: %w", err)
-	}
-	defer conn.Close()
-
-	// 设置超时
-	conn.SetDeadline(time.Now().Add(3 * time.Second))
-
-	// 构建 STUN Binding Request
-	message := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
-
-	// 发送请求
-	if _, err := conn.Write(message.Raw); err != nil {
-		return "", 0, fmt.Errorf("发送失败: %w", err)
-	}
-
-	// 读取响应
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return "", 0, fmt.Errorf("读取失败: %w", err)
-	}
-
-	// 解析响应
-	response := new(stun.Message)
-	response.Raw = buf[:n]
-	if err := response.Decode(); err != nil {
-		return "", 0, fmt.Errorf("解析失败: %w", err)
-	}
-
-	// 提取 XOR-MAPPED-ADDRESS
-	var xorAddr stun.XORMappedAddress
-	if err := xorAddr.GetFrom(response); err != nil {
-		// 尝试 MAPPED-ADDRESS
-		var mappedAddr stun.MappedAddress
-		if err := mappedAddr.GetFrom(response); err != nil {
-			return "", 0, fmt.Errorf("无法获取地址: %w", err)
-		}
-		return mappedAddr.IP.String(), mappedAddr.Port, nil
-	}
-
-	return xorAddr.IP.String(), xorAddr.Port, nil
-}
-
-// detectWithHTTP 使用 HTTP 服务探测公网 IP（兜底）
-func detectWithHTTP() string {
-	client := &http.Client{Timeout: 5 * time.Second}
-	services := []string{
-		"https://api.ipify.org",
-		"https://ifconfig.me/ip",
-		"https://icanhazip.com",
-	}
-
-	for _, svc := range services {
-		resp, err := client.Get(svc)
-		if err != nil {
-			continue
-		}
-
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			continue
-		}
-
-		ipStr := trimWhitespace(string(body))
-		if ip := net.ParseIP(ipStr); ip != nil && ip.To4() != nil {
-			return ipStr
-		}
-	}
-	return ""
-}
-
-// trimWhitespace 去除字符串首尾空白
-func trimWhitespace(s string) string {
-	for len(s) > 0 && (s[0] == ' ' || s[0] == '\n' || s[0] == '\r' || s[0] == '\t') {
-		s = s[1:]
-	}
-	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\n' || s[len(s)-1] == '\r' || s[len(s)-1] == '\t') {
-		s = s[:len(s)-1]
-	}
-	return s
 }
 
 // findAvailablePort 随机选择一个可用端口
@@ -2873,41 +2588,6 @@ func parseIPv4String(raw string) string {
 		return ""
 	}
 	return ip4.String()
-}
-
-func shouldRefreshConcreteLANListenerAddr(addr multiaddr.Multiaddr, tcpPort int, udpPort int) bool {
-	if addr == nil {
-		return false
-	}
-	if strings.Contains(addr.String(), "p2p-circuit") {
-		return false
-	}
-
-	ipStr, err := addr.ValueForProtocol(multiaddr.P_IP4)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
-		return false
-	}
-	ip4 := ip.To4()
-	if ip4 == nil || ip4.Equal(net.IPv4zero) || !ip4.IsPrivate() {
-		return false
-	}
-
-	if portStr, err := addr.ValueForProtocol(multiaddr.P_TCP); err == nil {
-		port, convErr := strconv.Atoi(portStr)
-		return convErr == nil && port == tcpPort
-	}
-
-	if portStr, err := addr.ValueForProtocol(multiaddr.P_UDP); err == nil &&
-		strings.Contains(addr.String(), "/quic-v1") {
-		port, convErr := strconv.Atoi(portStr)
-		return convErr == nil && port == udpPort
-	}
-
-	return false
 }
 
 func buildConcreteLANListenerAddrs(localIP string, tcpPort int, udpPort int) []multiaddr.Multiaddr {
