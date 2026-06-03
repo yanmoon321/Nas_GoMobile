@@ -307,6 +307,9 @@ type MobileNode struct {
 	// 消息回调处理器
 	msgHandler MessageHandler
 
+	// 代理实际绑定的端口（可能与请求端口不同，当首选端口被占用时）
+	proxyActualPort int
+
 	// 当前监听的端口（用于动态添加监听地址）
 	tcpPort int
 	udpPort int
@@ -328,6 +331,11 @@ type MobileNode struct {
 	lastPathEventTargetID  string
 	lastPathEventPrimary   string
 	lastPathEventRemote    string
+	lastPathEventStatus    string
+	lastPathEventIssue     string
+	lastPathEventDetail    string
+	lastPathEventTrigger   string
+	lastPathEventAtUnix    int64
 }
 
 const directPathTraceTTL = 2 * time.Minute
@@ -361,6 +369,11 @@ func (n *MobileNode) clearDirectPathTraceLocked() {
 	n.lastPathEventTargetID = ""
 	n.lastPathEventPrimary = ""
 	n.lastPathEventRemote = ""
+	n.lastPathEventStatus = ""
+	n.lastPathEventIssue = ""
+	n.lastPathEventDetail = ""
+	n.lastPathEventTrigger = ""
+	n.lastPathEventAtUnix = 0
 }
 
 func (n *MobileNode) clearDirectPathTraceForPeerLocked(target peer.ID) {
@@ -382,6 +395,16 @@ func (n *MobileNode) clearDirectPathTraceForPeerLocked(target peer.ID) {
 		n.activeDirectPathPeerID = ""
 		n.activeDirectPathSource = ""
 		n.activeDirectPathRemote = ""
+	}
+	if n.lastPathEventTargetID == targetPeerID {
+		n.lastPathEventTargetID = ""
+		n.lastPathEventPrimary = ""
+		n.lastPathEventRemote = ""
+		n.lastPathEventStatus = ""
+		n.lastPathEventIssue = ""
+		n.lastPathEventDetail = ""
+		n.lastPathEventTrigger = ""
+		n.lastPathEventAtUnix = 0
 	}
 }
 
@@ -555,14 +578,24 @@ func (n *MobileNode) emitTransportStateAsync(targetPeerID string, networkStatus 
 	}
 
 	go func() {
-		n.mu.RLock()
+		n.mu.Lock()
+		n.lastPathEventTargetID = strings.TrimSpace(targetPeerID)
+		n.lastPathEventStatus = networkStatus
+		n.lastPathEventIssue = issue
+		n.lastPathEventDetail = issueDetail
+		n.lastPathEventTrigger = trigger
+		n.lastPathEventAtUnix = time.Now().UnixMilli()
 		handler := n.msgHandler
 		if handler == nil {
-			n.mu.RUnlock()
+			n.mu.Unlock()
 			return
 		}
 		info := n.getConnectionInfoLocked()
-		n.mu.RUnlock()
+		if info != nil {
+			n.lastPathEventPrimary = info.PrimaryPath
+			n.lastPathEventRemote = info.RemoteAddr
+		}
+		n.mu.Unlock()
 
 		if info == nil {
 			return
@@ -636,6 +669,7 @@ type StartHostResult struct {
 	PeerID       string // 节点 PeerID
 	PrivKeyBytes []byte // 私钥字节（仅当 Go 端生成时有值，Flutter 需要保存）
 	IsNewKey     bool   // 是否是新生成的私钥
+	P2pPort      int    // 节点监听端口（TCP 和 UDP/QUIC 统一使用同一端口）
 }
 
 // NewMobileNode 会创建一个新的节点实例.
@@ -744,10 +778,11 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	setCurrentLANIP(localIP)
 	fmt.Printf("[StartHost] anet 当前内网 IP: %s\n", localIP)
 
-	// 随机选择可用端口
-	tcpPort := findAvailablePort("tcp")
-	udpPort := findAvailablePort("udp")
-	fmt.Printf("[StartHost] 选择端口: TCP=%d, UDP=%d\n", tcpPort, udpPort)
+	// 随机选择可用端口（TCP 和 UDP 统一使用同一端口）
+	p2pPort := findAvailablePortDual()
+	tcpPort := p2pPort
+	udpPort := p2pPort
+	fmt.Printf("[StartHost] 选择统一端口: %d (TCP+UDP)\n", p2pPort)
 
 	// 保存端口到结构体（用于动态添加监听地址）
 	n.tcpPort = tcpPort
@@ -881,6 +916,7 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		PeerID:       n.h.ID().String(),
 		PrivKeyBytes: newPrivKeyBytes,
 		IsNewKey:     isNewKey,
+		P2pPort:      p2pPort,
 	}, nil
 }
 
@@ -1070,6 +1106,10 @@ type ConnectionInfo struct {
 	LastHolePunchAtUnix   int64
 	LastDirectDialSuccess bool
 	LastDirectDialAtUnix  int64
+	ConnectionIssue       string
+	ConnectionIssueDetail string
+	LastEventTrigger      string
+	LastEventAtUnix       int64
 	DebugSummary          string
 }
 
@@ -1497,18 +1537,22 @@ func (n *MobileNode) LogTargetConnSnapshot(prefix string) {
 
 func (n *MobileNode) getConnectionInfoLocked() *ConnectionInfo {
 	info := &ConnectionInfo{
-		Type:                "disconnected",
-		PrimaryPath:         "disconnected",
-		DirectPathSource:    "unknown",
-		AvailablePathMask:   0,
-		ProxyRunning:        n.proxySrv != nil,
-		RemoteAddr:          "",
-		IsRelay:             false,
-		IsLan:               false,
-		Connectedness:       "NotConnected",
-		RelayConnectedness:  "NotConnected",
-		TargetConnectedness: "NotConnected",
-		DebugSummary:        "host=nil",
+		Type:                  "disconnected",
+		PrimaryPath:           "disconnected",
+		DirectPathSource:      "unknown",
+		AvailablePathMask:     0,
+		ProxyRunning:          n.proxySrv != nil,
+		RemoteAddr:            "",
+		IsRelay:               false,
+		IsLan:                 false,
+		Connectedness:         "NotConnected",
+		RelayConnectedness:    "NotConnected",
+		TargetConnectedness:   "NotConnected",
+		ConnectionIssue:       n.lastPathEventIssue,
+		ConnectionIssueDetail: n.lastPathEventDetail,
+		LastEventTrigger:      n.lastPathEventTrigger,
+		LastEventAtUnix:       n.lastPathEventAtUnix,
+		DebugSummary:          "host=nil",
 	}
 
 	if n.h == nil {
@@ -1533,6 +1577,10 @@ func (n *MobileNode) getConnectionInfoLocked() *ConnectionInfo {
 	info.LastHolePunchAtUnix = n.lastHolePunchAtUnix
 	info.LastDirectDialSuccess = n.lastDirectDialSuccess && n.lastDirectDialPeerID == info.TargetPeerID
 	info.LastDirectDialAtUnix = n.lastDirectDialAtUnix
+	info.ConnectionIssue = n.lastPathEventIssue
+	info.ConnectionIssueDetail = n.lastPathEventDetail
+	info.LastEventTrigger = n.lastPathEventTrigger
+	info.LastEventAtUnix = n.lastPathEventAtUnix
 
 	// 获取连接状态
 	connectedness := n.h.Network().Connectedness(n.targetPeer.ID)
@@ -1656,12 +1704,17 @@ func (n *MobileNode) GetConnectionInfo() (info *ConnectionInfo) {
 	return n.getConnectionInfoLocked()
 }
 
+// proxyPortFallbackAttempts 端口冲突时的最大尝试次数
+const proxyPortFallbackAttempts = 5
+
 // StartProxy 会启动本地HTTP代理服务器.
-// proxyPort: 本地监听端口.
-func (n *MobileNode) StartProxy(proxyPort int) (err error) {
+// proxyPort: 首选本地监听端口. 如果被占用，会自动尝试后续端口.
+// 返回实际绑定的端口号.
+func (n *MobileNode) StartProxy(proxyPort int) (actualPort int, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			logRecoveredPanic("StartProxy", r)
+			actualPort = 0
 			err = fmt.Errorf("StartProxy panic: %v", r)
 		}
 	}()
@@ -1670,12 +1723,38 @@ func (n *MobileNode) StartProxy(proxyPort int) (err error) {
 
 	if n.proxySrv != nil {
 		fmt.Println("Proxy already started")
-		return nil
+		return n.proxyActualPort, nil
 	}
+
+	// 尝试绑定端口，如果被占用则递增尝试
+	var listener net.Listener
+	boundPort := 0
+	for i := 0; i < proxyPortFallbackAttempts; i++ {
+		candidatePort := proxyPort + i
+		addr := fmt.Sprintf("127.0.0.1:%d", candidatePort)
+		listener, err = net.Listen("tcp", addr)
+		if err == nil {
+			boundPort = candidatePort
+			if i > 0 {
+				fmt.Printf("[Proxy] 首选端口 %d 被占用，使用备选端口: %d\n", proxyPort, boundPort)
+			}
+			break
+		}
+		if strings.Contains(err.Error(), "address already in use") {
+			fmt.Printf("[Proxy] 端口 %d 被占用，尝试下一个...\n", candidatePort)
+			continue
+		}
+		// 非端口占用的错误，直接返回
+		return 0, fmt.Errorf("proxy 端口绑定失败: %w", err)
+	}
+	if listener == nil {
+		return 0, fmt.Errorf("proxy 端口绑定失败: 端口 %d-%d 均被占用", proxyPort, proxyPort+proxyPortFallbackAttempts-1)
+	}
+
+	n.proxyActualPort = boundPort
 
 	// 构造本地 HTTP 代理服务器，配置合理的超时以提升健壮性
 	n.proxySrv = &http.Server{
-		Addr:         fmt.Sprintf("127.0.0.1:%d", proxyPort),
 		ReadTimeout:  30 * time.Second,  // 读取请求头/体超时
 		WriteTimeout: 120 * time.Second, // 写响应体超时（允许长传输）
 		IdleTimeout:  90 * time.Second,  // 空闲连接超时
@@ -1693,17 +1772,14 @@ func (n *MobileNode) StartProxy(proxyPort int) (err error) {
 		}),
 	}
 
+	fmt.Printf("[Proxy] 启动成功，监听端口: %d\n", boundPort)
+
 	go func() {
-		if err := n.proxySrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			// 端口占用时，明确提示，不做自动端口回退
-			if strings.Contains(err.Error(), "address already in use") {
-				fmt.Printf("Proxy端口被占用: %d\n", proxyPort)
-			} else {
-				fmt.Printf("Proxy server failed: %v\n", err)
-			}
+		if err := n.proxySrv.Serve(listener); err != nil && err != http.ErrServerClosed {
+			fmt.Printf("Proxy server failed: %v\n", err)
 		}
 	}()
-	return nil
+	return boundPort, nil
 }
 
 // StopProxy 仅停止本地 HTTP 代理，不影响主机与会话
@@ -2043,6 +2119,9 @@ func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
 		connectednessToString(netw.Connectedness(peerID)),
 		len(netw.ConnsToPeer(peerID)),
 	)
+
+	// 3. 等待连接断开，确保所有连接已关闭
+	// time.Sleep(peerDisconnectTimeout)
 }
 
 func (n *MobileNode) connectTargetWithAddrsLocked(trace string, stage string, targetPeerID peer.ID, addrs []multiaddr.Multiaddr, ttl time.Duration, timeout time.Duration) error {
@@ -2420,6 +2499,22 @@ func isPortAvailable(network string, port int) bool {
 	}
 	conn.Close()
 	return true
+}
+
+// findAvailablePortDual 找一个 TCP 和 UDP 都可用的端口
+func findAvailablePortDual() int {
+	const minPort = 30000
+	const maxPort = 59999
+	const maxAttempts = 100
+
+	for i := 0; i < maxAttempts; i++ {
+		port := minPort + mrand.Intn(maxPort-minPort+1)
+		if isPortAvailable("tcp", port) && isPortAvailable("udp", port) {
+			return port
+		}
+	}
+	fmt.Printf("[findAvailablePortDual] 警告: 无法找到 TCP+UDP 都可用的端口，回退到分别查找\n")
+	return findAvailablePort("tcp")
 }
 
 type lanCandidate struct {
