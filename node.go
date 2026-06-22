@@ -65,6 +65,7 @@ const peerDisconnectTimeout = 5 * time.Second
 const peerDisconnectPollInterval = 100 * time.Millisecond
 const quicListenerRestoreAttempts = 2
 const quicListenerRestoreRetryDelay = 300 * time.Millisecond
+const holePunchRelayDrainDelay = 1500 * time.Millisecond
 
 // ============================================================================
 // 公网地址探测结果（全局变量）
@@ -448,6 +449,7 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 		t.node.lastHolePunchAtUnix = evt.Timestamp
 		if hpEvt.Success {
 			t.node.emitTransportStateAsync("", "connected", "none", "", "holepunch_success")
+			t.node.scheduleRelayPathConvergence(evt.Remote, "holepunch_success")
 		}
 	case holepunch.DirectDialEvtT:
 		directEvt, ok := evt.Evt.(*holepunch.DirectDialEvt)
@@ -466,6 +468,7 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 		)
 		if directEvt.Success {
 			t.node.emitTransportStateAsync("", "connected", "none", "", "direct_dial_success")
+			t.node.scheduleRelayPathConvergence(evt.Remote, "direct_dial_success")
 		}
 	case holepunch.ProtocolErrorEvtT:
 		protocolEvt, ok := evt.Evt.(*holepunch.ProtocolErrorEvt)
@@ -1810,6 +1813,7 @@ func (n *MobileNode) StopProxy() (err error) {
 
 // 处理代理请求
 func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) {
+	requestStart := time.Now()
 	// 使用读锁，允许并发读取共享状态
 	n.mu.RLock()
 	if n.h == nil {
@@ -1841,14 +1845,17 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 	r.Header.Del("stream-protocol")
 
 	rid := time.Now().UnixNano()
-	fmt.Printf("Proxying request rid=%d %s %s to protocol %s\n", rid, r.Method, r.URL.Path, proto)
+	traceID := strings.TrimSpace(r.Header.Get("x-upload-trace-id"))
+	fmt.Printf("Proxying request rid=%d trace=%s %s %s to protocol %s\n", rid, traceID, r.Method, r.URL.Path, proto)
 
+	openStart := time.Now()
 	stream, err := n.openStreamWithRecovery(h, targetPeer, proto, rid, r.ContentLength)
 	if err != nil {
 		n.logConnectionSnapshot(fmt.Sprintf("[Proxy] open stream 失败 rid=%d", rid))
 		http.Error(w, fmt.Sprintf("failed to open stream: %v", err), http.StatusBadGateway)
 		return
 	}
+	openDone := time.Now()
 	defer stream.Close()
 
 	// 取消超时限制（大文件传输）
@@ -1856,22 +1863,26 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 
 	// fmt.Printf("stream流程 1开始写流 rid=%d Method=%s Path=%s ContentLength=%d\n", rid, r.Method, r.URL.Path, r.ContentLength)
 
+	writeStart := time.Now()
 	if err := r.Write(stream); err != nil {
 		fmt.Printf("Failed to write request rid=%d: %v\n", rid, err)
 		http.Error(w, fmt.Sprintf("failed to write request: %v", err), http.StatusBadGateway)
 		return
 	}
+	writeDone := time.Now()
 	// fmt.Printf("stream流程 2结束写流 rid=%d\n", rid)
 
 	// 读取响应阶段
 	stream.SetReadDeadline(time.Now().Add(300 * time.Second))
 
 	// fmt.Printf("stream流程 3开始读取响应 rid=%d...\n", rid)
+	respStart := time.Now()
 	resp, err := http.ReadResponse(bufio.NewReader(stream), r)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to read response: %v", err), http.StatusBadGateway)
 		return
 	}
+	respHeaderDone := time.Now()
 	// fmt.Printf("stream流程 4结束读取响应 rid=%d status=%s\n", rid, resp.Status)
 	defer resp.Body.Close()
 
@@ -1886,9 +1897,29 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 	// 复制响应体
 	//响应体拷贝缓冲
 	buf := make([]byte, 128*1024) // 128KB
-	if _, err := io.CopyBuffer(w, resp.Body, buf); err != nil {
-		fmt.Printf("响应体拷贝失败 rid=%d err=%v\n", rid, err)
+	bodyCopyStart := time.Now()
+	writtenBodyBytes, copyErr := io.CopyBuffer(w, resp.Body, buf)
+	bodyCopyDone := time.Now()
+	if copyErr != nil {
+		fmt.Printf("响应体拷贝失败 rid=%d err=%v\n", rid, copyErr)
 	}
+	fmt.Printf(
+		"[UploadTrace][Proxy] rid=%d trace=%s method=%s path=%s proto=%s req_bytes=%d resp_status=%d resp_bytes=%d open_ms=%d write_req_ms=%d wait_resp_hdr_ms=%d copy_resp_body_ms=%d roundtrip_ms=%d total_ms=%d\n",
+		rid,
+		traceID,
+		r.Method,
+		r.URL.Path,
+		proto,
+		r.ContentLength,
+		resp.StatusCode,
+		writtenBodyBytes,
+		openDone.Sub(openStart).Milliseconds(),
+		writeDone.Sub(writeStart).Milliseconds(),
+		respHeaderDone.Sub(respStart).Milliseconds(),
+		bodyCopyDone.Sub(bodyCopyStart).Milliseconds(),
+		bodyCopyDone.Sub(writeStart).Milliseconds(),
+		bodyCopyDone.Sub(requestStart).Milliseconds(),
+	)
 }
 
 func (n *MobileNode) openStreamWithRecovery(h host.Host, targetPeer peer.AddrInfo, proto string, rid int64, contentLength int64) (network.Stream, error) {
@@ -2124,6 +2155,109 @@ func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
 	// time.Sleep(peerDisconnectTimeout)
 }
 
+func (n *MobileNode) scheduleRelayPathConvergence(targetPeerID peer.ID, reason string) {
+	if n == nil || targetPeerID == "" {
+		return
+	}
+
+	go func() {
+		if n.ctx != nil {
+			select {
+			case <-time.After(holePunchRelayDrainDelay):
+			case <-n.ctx.Done():
+				return
+			}
+		} else {
+			time.Sleep(holePunchRelayDrainDelay)
+		}
+		n.convergeTargetToDirectPath(targetPeerID, reason)
+	}()
+}
+
+func (n *MobileNode) convergeTargetToDirectPath(targetPeerID peer.ID, reason string) {
+	if n == nil || n.h == nil || targetPeerID == "" {
+		return
+	}
+
+	n.mu.Lock()
+	trace := n.nextConnectTraceLocked()
+	currentTarget := n.targetPeer.ID
+	n.mu.Unlock()
+
+	if currentTarget == "" || currentTarget != targetPeerID {
+		logConnectTrace(trace, "relay 收敛跳过: target 已变化 current=%s scheduled=%s reason=%s", currentTarget, targetPeerID, reason)
+		return
+	}
+
+	netw := n.h.Network()
+	if netw == nil {
+		logConnectTrace(trace, "relay 收敛跳过: network unavailable target=%s reason=%s", targetPeerID, reason)
+		return
+	}
+
+	conns := netw.ConnsToPeer(targetPeerID)
+	if len(conns) == 0 {
+		logConnectTrace(trace, "relay 收敛跳过: 当前无 target 连接 target=%s reason=%s", targetPeerID, reason)
+		return
+	}
+
+	relayConns := make([]network.Conn, 0, len(conns))
+	directConns := make([]network.Conn, 0, len(conns))
+	for _, conn := range conns {
+		if conn == nil || conn.RemoteMultiaddr() == nil {
+			continue
+		}
+		if strings.Contains(conn.RemoteMultiaddr().String(), "p2p-circuit") {
+			relayConns = append(relayConns, conn)
+			continue
+		}
+		directConns = append(directConns, conn)
+	}
+
+	if len(directConns) == 0 {
+		logConnectTrace(trace, "relay 收敛跳过: 尚无直连承载 target=%s reason=%s conns=%s", targetPeerID, reason, formatConnRemotes(conns))
+		return
+	}
+	if len(relayConns) == 0 {
+		logConnectTrace(trace, "relay 收敛跳过: 已无 relay 承载 target=%s reason=%s conns=%s", targetPeerID, reason, formatConnRemotes(conns))
+		return
+	}
+
+	logConnectTrace(trace, "relay 收敛开始: target=%s reason=%s relayConns=%s directConns=%s",
+		targetPeerID,
+		reason,
+		formatConnRemotes(relayConns),
+		formatConnRemotes(directConns),
+	)
+	for _, conn := range relayConns {
+		_ = conn.Close()
+	}
+
+	time.Sleep(200 * time.Millisecond)
+
+	afterConns := netw.ConnsToPeer(targetPeerID)
+	afterRelayConns := make([]network.Conn, 0, len(afterConns))
+	afterDirectConns := make([]network.Conn, 0, len(afterConns))
+	for _, conn := range afterConns {
+		if conn == nil || conn.RemoteMultiaddr() == nil {
+			continue
+		}
+		if strings.Contains(conn.RemoteMultiaddr().String(), "p2p-circuit") {
+			afterRelayConns = append(afterRelayConns, conn)
+			continue
+		}
+		afterDirectConns = append(afterDirectConns, conn)
+	}
+
+	logConnectTrace(trace, "relay 收敛完成: target=%s reason=%s remainingRelay=%d remainingDirect=%d conns=%s",
+		targetPeerID,
+		reason,
+		len(afterRelayConns),
+		len(afterDirectConns),
+		formatConnRemotes(afterConns),
+	)
+}
+
 func (n *MobileNode) connectTargetWithAddrsLocked(trace string, stage string, targetPeerID peer.ID, addrs []multiaddr.Multiaddr, ttl time.Duration, timeout time.Duration) error {
 	if n == nil || n.h == nil {
 		return fmt.Errorf("节点未启动")
@@ -2201,6 +2335,17 @@ func (n *MobileNode) connectTargetViaRelayLocked(trace string, relayInfo peer.Ad
 
 	logConnectTrace(trace, "目标预热成功后的 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
 	logConnectTrace(trace, "目标预热成功")
+	directCandidates := buildDirectDialCandidateAddrs(oldPeerstoreAddrs, n.h.Peerstore().Addrs(targetPeerID))
+	if len(directCandidates) == 0 {
+		logConnectTrace(trace, "目标直连候选为空（当前仅有 relay 地址）")
+	} else {
+		logConnectTrace(trace, "目标直连候选: %s", formatMultiaddrs(directCandidates))
+		if err := n.connectTargetWithAddrsLocked(trace, "目标主动直连尝试", targetPeerID, directCandidates, peerstore.PermanentAddrTTL, 5*time.Second); err != nil {
+			logConnectTrace(trace, "目标主动直连失败 class=%s err=%v", classifyStreamError(err), err)
+		} else {
+			logConnectTrace(trace, "目标主动直连成功，等待连接收敛")
+		}
+	}
 	n.logLocalAddrDiagnosticsLocked(trace, "target_prewarm_success")
 	return nil
 }
@@ -2536,10 +2681,23 @@ func getCurrentLANIPFromAnet() string {
 
 	preferred := detectCurrentOutboundIPv4()
 	if preferred != "" {
+		bestScore := scoreLANCandidate(candidates[0])
 		for _, candidate := range candidates {
 			if candidate.ip == preferred {
-				fmt.Printf("anet 当前内网 IP: [%s] (route-selected from %v)\n", preferred, formatLANCandidates(candidates))
-				return preferred
+				preferredScore := scoreLANCandidate(candidate)
+				if preferredScore >= bestScore {
+					fmt.Printf("anet 当前内网 IP: [%s] (route-selected from %v)\n", preferred, formatLANCandidates(candidates))
+					return preferred
+				}
+				fmt.Printf("anet route-selected IPv4 [%s] 降级: iface=%s score=%d, 改用更优候选 [%s] score=%d from %v\n",
+					preferred,
+					candidate.ifaceName,
+					preferredScore,
+					candidates[0].ip,
+					bestScore,
+					formatLANCandidates(candidates),
+				)
+				break
 			}
 		}
 	}
@@ -2583,6 +2741,17 @@ func getLANIPCandidatesFromAnet() []lanCandidate {
 			}
 		}
 	}
+	sort.SliceStable(result, func(i, j int) bool {
+		leftScore := scoreLANCandidate(result[i])
+		rightScore := scoreLANCandidate(result[j])
+		if leftScore != rightScore {
+			return leftScore > rightScore
+		}
+		if result[i].ifaceName != result[j].ifaceName {
+			return result[i].ifaceName < result[j].ifaceName
+		}
+		return result[i].ip < result[j].ip
+	})
 	fmt.Printf("anet 候选内网 IP: %v\n", formatLANCandidates(result))
 	return result
 }
@@ -2630,6 +2799,83 @@ func formatLANCandidates(candidates []lanCandidate) string {
 		return "[]"
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func scoreLANCandidate(candidate lanCandidate) int {
+	score := 0
+	ifaceName := strings.ToLower(strings.TrimSpace(candidate.ifaceName))
+
+	switch {
+	case hasAnyPrefix(ifaceName, "wlan", "wifi", "eth", "en"):
+		score += 60
+	case hasAnyPrefix(ifaceName, "rmnet", "ccmni", "pdp", "wwan"):
+		score += 45
+	}
+
+	switch {
+	case hasAnyPrefix(ifaceName, "docker", "veth", "br-", "virbr", "dummy", "ifb", "tun", "tap", "wg"):
+		score -= 90
+	case strings.Contains(ifaceName, "bridge"),
+		strings.Contains(ifaceName, "vpn"),
+		strings.Contains(ifaceName, "tailscale"),
+		strings.Contains(ifaceName, "clat"):
+		score -= 70
+	}
+
+	ip := net.ParseIP(candidate.ip)
+	if ip4 := ip.To4(); ip4 != nil {
+		switch {
+		case ip4[0] == 192 && ip4[1] == 168:
+			score += 25
+		case ip4[0] == 10:
+			score += 20
+		case ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31:
+			score += 5
+		}
+	}
+
+	return score
+}
+
+func hasAnyPrefix(value string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(value, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildDirectDialCandidateAddrs(groups ...[]multiaddr.Multiaddr) []multiaddr.Multiaddr {
+	publicAddrs := make([]multiaddr.Multiaddr, 0)
+	privateAddrs := make([]multiaddr.Multiaddr, 0)
+	otherAddrs := make([]multiaddr.Multiaddr, 0)
+
+	for _, addrs := range groups {
+		for _, addr := range addrs {
+			if addr == nil || strings.Contains(addr.String(), "p2p-circuit") {
+				continue
+			}
+
+			ip, err := manet.ToIP(addr)
+			if err == nil {
+				if ip4 := ip.To4(); ip4 != nil && ip4.IsPrivate() {
+					privateAddrs = append(privateAddrs, addr)
+				} else {
+					publicAddrs = append(publicAddrs, addr)
+				}
+				continue
+			}
+
+			otherAddrs = append(otherAddrs, addr)
+		}
+	}
+
+	result := make([]multiaddr.Multiaddr, 0, len(publicAddrs)+len(otherAddrs)+len(privateAddrs))
+	result = append(result, publicAddrs...)
+	result = append(result, otherAddrs...)
+	result = append(result, privateAddrs...)
+	return multiaddr.Unique(result)
 }
 
 func shouldReplaceLocalListenerAddr(addr multiaddr.Multiaddr, tcpPort int, udpPort int) bool {
