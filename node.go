@@ -19,7 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -32,12 +31,9 @@ import (
 	basichost "github.com/libp2p/go-libp2p/p2p/host/basic"
 	_ "github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoreds/pb"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
-	autonatv2 "github.com/libp2p/go-libp2p/p2p/protocol/autonatv2"
-	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	_ "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/pb"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	_ "github.com/libp2p/go-libp2p/p2p/protocol/holepunch/pb"
-	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
 	_ "github.com/libp2p/go-libp2p/p2p/protocol/identify/pb"
 	_ "github.com/libp2p/go-libp2p/p2p/security/noise/pb"
 
@@ -823,15 +819,6 @@ func logConnectTrace(trace string, format string, args ...any) {
 	fmt.Printf("%s %s\n", prefix, fmt.Sprintf(format, args...))
 }
 
-// StartHostResult 启动主机的返回结果（gomobile 兼容）
-type StartHostResult struct {
-	PeerID         string // 节点 PeerID
-	PrivKeyBytes   []byte // 私钥字节（仅当 Go 端生成时有值，Flutter 需要保存）
-	IsNewKey       bool   // 是否是新生成的私钥
-	P2pPort        int    // 节点监听端口（TCP 和 UDP/QUIC 统一使用同一端口）
-	HostInstanceID string // 本次 StartHost 生命周期的连接事务 host identity
-}
-
 // ConnectionCommandAckV1 confirms acceptance or rejection of a v1 command.
 // A successful cancellation is not terminal proof; the matching path event is.
 type ConnectionCommandAckV1 struct {
@@ -859,269 +846,6 @@ func NewMobileNode() *MobileNode {
 	}
 	go node.runPathEventDispatcher()
 	return node
-}
-
-// StartHost 仅启动 libp2p 主机，不进行连接.
-// privKeyBytes: 如果提供，将用于创建libp2p主机；否则将生成新的随机密钥.
-// 返回 StartHostResult，包含 PeerID 和私钥（如果是新生成的）
-func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			logRecoveredPanic("StartHost", r)
-			result = nil
-			err = fmt.Errorf("StartHost panic: %v", r)
-		}
-	}()
-	n.lifecycleMu.Lock()
-	defer n.lifecycleMu.Unlock()
-
-	// ========== 强制引用，防止 gomobile DCE ==========
-	// holepunch
-	_ = holepunch.ErrClosed
-	_ = holepunch.Protocol
-	_ = holepunch.StreamTimeout
-	_ = holepunch.ErrHolePunchActive
-
-	// identify - 关键！用于交换 observed addresses
-	_ = identify.ID
-	_ = identify.HasConsistentTransport
-
-	// autonatv2 - 关键！用于检测公网 IP:Port
-	_ = autonatv2.ServiceName
-	_ = autonatv2.ErrNoPeers
-	_, _ = autonatv2.New(nil)
-
-	// circuitv2/client
-	_ = client.StreamTimeout
-	_ = client.DialTimeout
-	_ = client.DialRelayTimeout
-	_ = client.HopTagWeight
-
-	// A Flutter hot restart only reattaches the bridge capability. Rebuilding
-	// the live host here would drop streams, relay reservations, and the v1
-	// event identity even though the process-level node is still healthy.
-	n.mu.RLock()
-	existingHost := n.h
-	existingHostID := n.hostInstanceID
-	existingPort := n.tcpPort
-	n.mu.RUnlock()
-	if existingHost != nil && existingHostID != "" {
-		return &StartHostResult{
-			PeerID:         existingHost.ID().String(),
-			IsNewKey:       false,
-			P2pPort:        existingPort,
-			HostInstanceID: existingHostID,
-		}, nil
-	}
-
-	var _ = holepunch.Protocol // 这一行必须和 NewHost 在同一个 .go 文件
-	var _ = autonatv2.ServiceName
-
-	// 处理私钥：Flutter 传入则使用，否则生成新的
-	var privKey crypto.PrivKey
-	var newPrivKeyBytes []byte
-	isNewKey := false
-
-	if len(privKeyBytes) > 0 {
-		// 使用 Flutter 传入的私钥
-		var err error
-		privKey, err = ParsePrivateKey(privKeyBytes)
-		if err != nil {
-			return nil, fmt.Errorf("私钥解析失败: %v", err)
-		}
-		fmt.Println("使用 Flutter 传入的私钥")
-	} else {
-		// 生成新私钥
-		var err error
-		privKey, _, err = crypto.GenerateEd25519Key(rand.Reader)
-		if err != nil {
-			return nil, fmt.Errorf("生成私钥失败: %v", err)
-		}
-		// 序列化私钥，返回给 Flutter 保存
-		newPrivKeyBytes, err = crypto.MarshalPrivateKey(privKey)
-		if err != nil {
-			return nil, fmt.Errorf("序列化私钥失败: %v", err)
-		}
-		isNewKey = true
-		fmt.Println("生成新私钥，Flutter 需要保存")
-	}
-
-	// 获取默认中继地址
-	relayAddrInfo := getDefaultRelayAddrInfo()
-	resourceManager, err := newMobileResourceManager(relayAddrInfo)
-	if err != nil {
-		return nil, fmt.Errorf("创建移动端资源管理器失败: %w", err)
-	}
-
-	// Use the shared multiaddr interface view. Its Android implementation uses
-	// anet through the local go-multiaddr fork; other platforms use net.
-	localIP := getCurrentLANIPFromInterfaces()
-	setCurrentLANIP(localIP)
-	fmt.Printf("[StartHost] 当前内网 IP: %s\n", localIP)
-
-	// 随机选择可用端口（TCP 和 UDP 统一使用同一端口）
-	p2pPort := findAvailablePortDual()
-	tcpPort := p2pPort
-	udpPort := p2pPort
-	fmt.Printf("[StartHost] 选择统一端口: %d (TCP+UDP)\n", p2pPort)
-
-	// Bind each transport once on the wildcard address. AddrsFactory advertises
-	// the platform-derived LAN IP, so binding that concrete IP too only conflicts
-	// with the same TCP/UDP port during network refreshes.
-	listenerAddrs := buildWildcardListenerAddrs(tcpPort, udpPort)
-	listenAddrs := make([]string, 0, len(listenerAddrs))
-	for _, addr := range listenerAddrs {
-		listenAddrs = append(listenAddrs, addr.String())
-	}
-	fmt.Printf("[StartHost] 监听地址: %v\n", listenAddrs)
-
-	hostLifecycleToken := &hostLifecycleToken{}
-	opts := []libp2p.Option{
-		libp2p.Identity(privKey),
-		libp2p.ListenAddrStrings(listenAddrs...),
-		libp2p.ResourceManager(resourceManager),
-		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{relayAddrInfo}),
-		libp2p.EnableHolePunching(
-			holepunch.WithTracer(&mobileHolePunchTracer{node: n, hostLifecycleToken: hostLifecycleToken}),
-		),
-
-		libp2p.EnableAutoNATv2(),
-		libp2p.ForceReachabilityPrivate(),
-		libp2p.AddrsFactory(func(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
-			publicAddrMu.RLock()
-			logEnabled := enableAddrsFactoryLog
-			publicAddrMu.RUnlock()
-			currentLANIP := getCurrentLANIP()
-			removedLocalAddrs := make([]string, 0)
-			injectedLocalAddrs := make([]string, 0)
-			// The factory is called by libp2p while a host is being constructed.
-			// Its input already contains the listener addresses, so reading n.h here
-			// would race a later host lifecycle replacement.
-			listenerState := getListenerTransportState(addrs, nil, tcpPort, udpPort)
-
-			if logEnabled {
-				fmt.Printf("[AddrsFactory] 当前 LAN IP: %s\n", currentLANIP)
-				fmt.Printf("[AddrsFactory] 当前监听快照: %s\n", listenerState.DebugString())
-			}
-
-			result := make([]multiaddr.Multiaddr, 0, len(addrs)+4)
-
-			// 1. 保留非本地私网的地址；本地私网地址统一由当前 LAN IP 重建，避免残留旧 Wi-Fi IP。
-			for _, addr := range addrs {
-				s := addr.String()
-				if strings.Contains(s, "/ip4/127.0.0.1/") && !strings.Contains(s, "p2p-circuit") {
-					continue
-				}
-				if shouldReplaceLocalListenerAddr(addr, tcpPort, udpPort) {
-					if logEnabled {
-						removedLocalAddrs = append(removedLocalAddrs, s)
-					}
-					continue
-				}
-				result = append(result, addr)
-			}
-
-			// 2. 重新注入当前网络环境下的 LAN 地址。
-			if currentLANIP != "" {
-				for _, port := range listenerState.TCPPorts {
-					if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/tcp/%d", currentLANIP, port)); err == nil {
-						if !containsAddr(result, ma) {
-							result = append(result, ma)
-							if logEnabled {
-								injectedLocalAddrs = append(injectedLocalAddrs, ma.String())
-							}
-						}
-					}
-				}
-				for _, port := range listenerState.QUICPorts {
-					if ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", currentLANIP, port)); err == nil {
-						if !containsAddr(result, ma) {
-							result = append(result, ma)
-							if logEnabled {
-								injectedLocalAddrs = append(injectedLocalAddrs, ma.String())
-							}
-						}
-					}
-				}
-			}
-
-			// 3. 不再手工拼接公网直连地址。
-			// Android 上通过独立 socket 得到的 STUN/HTTP 结果无法稳定映射到 libp2p
-			// 实际使用的传输 socket，错误的外部地址比没有更糟。跨网直连候选统一交给
-			// libp2p 自身的 observed addr / relay 机制学习。
-
-			if logEnabled {
-				fmt.Printf("[AddrsFactory] 已移除旧 LAN 地址: %v\n", removedLocalAddrs)
-				fmt.Printf("[AddrsFactory] 已注入新 LAN 地址: %v\n", injectedLocalAddrs)
-			}
-
-			return result
-		}),
-	}
-
-	// Build the host without n.mu. lifecycleMu prevents Stop or another
-	// StartHost from overlapping this external operation.
-	hostCtx, hostCancel := context.WithCancel(context.Background())
-	h, err := libp2p.New(opts...)
-	if err != nil {
-		hostCancel()
-		_ = resourceManager.Close()
-		return nil, fmt.Errorf("创建主机失败: %v", err)
-	}
-
-	// Publish the complete lifecycle snapshot atomically after construction.
-	n.mu.Lock()
-	if n.h != nil || n.hostInstanceID != "" {
-		n.mu.Unlock()
-		hostCancel()
-		_ = h.Close()
-		return nil, fmt.Errorf("host lifecycle changed while creating a new host")
-	}
-	previousCancel := n.cancel
-	n.h = h
-	n.ctx = hostCtx
-	n.cancel = hostCancel
-	n.hostLifecycleToken = hostLifecycleToken
-	n.tcpPort = tcpPort
-	n.udpPort = udpPort
-	n.resetTransportContractForNewHostLocked()
-	hostInstanceID := n.hostInstanceID
-	n.mu.Unlock()
-	if previousCancel != nil {
-		previousCancel()
-	}
-
-	fmt.Printf("App Host 启动成功. 节点ID: %s\n", h.ID().String())
-	for _, addr := range h.Addrs() {
-		fmt.Printf("节点监听地址: %s\n", addr.String())
-	}
-
-	n.registerNetworkDiagnostics(h)
-	n.registerEventBusDiagnostics(h, hostCtx)
-
-	fmt.Printf("=== 协议检查开始 ===\n")
-	protocols := h.Mux().Protocols()
-	fmt.Printf("libp2p支持的协议总数: %d\n", len(protocols))
-
-	for i, p := range protocols {
-		protocolStr := string(p)
-		fmt.Printf("[%d] %s\n", i+1, protocolStr)
-
-		if protocolStr == "/libp2p/dcutr" {
-			logger.Info("*** 找到DCUtR协议 ***")
-		}
-	}
-
-	// 注册 StreamHandler（接收 NAS 主动推送的消息）
-	n.registerStreamHandlers(h)
-
-	return &StartHostResult{
-		PeerID:         h.ID().String(),
-		PrivKeyBytes:   newPrivKeyBytes,
-		IsNewKey:       isNewKey,
-		P2pPort:        p2pPort,
-		HostInstanceID: hostInstanceID,
-	}, nil
 }
 
 // ConnectToRelay 连接到 NAS（可选指定中继地址）
