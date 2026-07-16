@@ -433,6 +433,31 @@ func TestStartHostReusesRunningConnectionContractHostID(t *testing.T) {
 	}
 }
 
+func TestStopThenStartHostCreatesNewConnectionContractHostID(t *testing.T) {
+	node := NewMobileNode()
+
+	first, err := node.StartHost(nil)
+	if err != nil {
+		t.Fatalf("first StartHost() error = %v", err)
+	}
+	node.Stop()
+	if capabilities := node.GetTransportCapabilitiesV1(); capabilities != nil {
+		t.Fatalf("capabilities after Stop = %+v, want nil", capabilities)
+	}
+
+	second, err := node.StartHost(nil)
+	if err != nil {
+		t.Fatalf("second StartHost() error = %v", err)
+	}
+	defer node.Stop()
+	if first.HostInstanceID == "" || second.HostInstanceID == "" {
+		t.Fatalf("StartHost host IDs = %q, %q; want non-empty values", first.HostInstanceID, second.HostInstanceID)
+	}
+	if first.HostInstanceID == second.HostInstanceID {
+		t.Fatalf("StartHost host IDs = %q, %q; want a new identity after explicit Stop", first.HostInstanceID, second.HostInstanceID)
+	}
+}
+
 func TestTransportCapabilitiesV1ReportsOnlyTheRunningHost(t *testing.T) {
 	node := NewMobileNode()
 	defer node.Stop()
