@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	mrand "math/rand"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
@@ -26,7 +29,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/protocol"
-	"github.com/wlynxg/anet"
+	"github.com/libp2p/go-libp2p/core/record"
 
 	_ "github.com/libp2p/go-libp2p/p2p/host/autonat/pb"
 	basichost "github.com/libp2p/go-libp2p/p2p/host/basic"
@@ -61,11 +64,23 @@ func init() {
 var logger = log.Logger("nasapp")
 
 const relayReconnectCooldown = 3 * time.Second
+const proxyRecoveryFailureCooldown = 3 * time.Second
+const proxyControlProbeResponseHeaderTimeout = 4 * time.Second
+const proxyDefaultResponseHeaderTimeout = 300 * time.Second
 const peerDisconnectTimeout = 5 * time.Second
 const peerDisconnectPollInterval = 100 * time.Millisecond
 const quicListenerRestoreAttempts = 2
 const quicListenerRestoreRetryDelay = 300 * time.Millisecond
-const holePunchRelayDrainDelay = 1500 * time.Millisecond
+const directUpgradeObservationDelay = 1500 * time.Millisecond
+
+// proxyResponseHeaderTimeout limits only the small, idempotent connection
+// probe. Business requests retain the existing long response-header budget.
+func proxyResponseHeaderTimeout(method, path string) time.Duration {
+	if method == http.MethodPost && path == "/login/checkSuper" {
+		return proxyControlProbeResponseHeaderTimeout
+	}
+	return proxyDefaultResponseHeaderTimeout
+}
 
 // ============================================================================
 // 公网地址探测结果（全局变量）
@@ -79,6 +94,10 @@ var (
 	publicAddrMu sync.RWMutex
 
 	enableAddrsFactoryLog = false
+
+	// A new Go host owns a new path-event epoch. Flutter pairs this with the
+	// per-host sequence so a restarted host can safely begin its sequence again.
+	pathEventEpochCounter atomic.Uint64
 )
 
 func SetAddrsFactoryLogEnabled(enabled bool) {
@@ -142,14 +161,24 @@ func getDefaultRelayAddrInfo() peer.AddrInfo {
 // clearPeerBackoff 清除指定节点的 backoff 记录
 // 用于避免 "dial backoff" 错误，允许立即重新连接
 func (n *MobileNode) clearPeerBackoff(peerID peer.ID) {
+	if n == nil {
+		return
+	}
+	n.mu.RLock()
+	h := n.h
+	n.mu.RUnlock()
+	clearPeerBackoffForHost(h, peerID)
+}
+
+func clearPeerBackoffForHost(h host.Host, peerID peer.ID) {
 	if peerID == "" {
 		return
 	}
-	if n == nil || n.h == nil {
+	if h == nil {
 		fmt.Printf("[clearPeerBackoff] host unavailable, skip peer=%s\n", peerID)
 		return
 	}
-	netw := n.h.Network()
+	netw := h.Network()
 	if netw == nil {
 		fmt.Printf("[clearPeerBackoff] network unavailable, skip peer=%s\n", peerID)
 		return
@@ -161,10 +190,20 @@ func (n *MobileNode) clearPeerBackoff(peerID peer.ID) {
 }
 
 func (n *MobileNode) waitForPeerDisconnected(peerID peer.ID, trace string, timeout time.Duration) bool {
-	if peerID == "" || n == nil || n.h == nil {
+	if n == nil {
 		return true
 	}
-	netw := n.h.Network()
+	n.mu.RLock()
+	h := n.h
+	n.mu.RUnlock()
+	return waitForPeerDisconnectedOnHost(h, peerID, trace, timeout)
+}
+
+func waitForPeerDisconnectedOnHost(h host.Host, peerID peer.ID, trace string, timeout time.Duration) bool {
+	if peerID == "" || h == nil {
+		return true
+	}
+	netw := h.Network()
 	if netw == nil {
 		return true
 	}
@@ -191,6 +230,46 @@ func (n *MobileNode) waitForPeerDisconnected(peerID peer.ID, trace string, timeo
 			return false
 		}
 		time.Sleep(peerDisconnectPollInterval)
+	}
+}
+
+func (n *MobileNode) waitForPeerDisconnectedForAttempt(attemptCtx context.Context, attemptID uint64, h host.Host, peerID peer.ID, trace string, timeout time.Duration) error {
+	if peerID == "" || h == nil || h.Network() == nil {
+		return nil
+	}
+	netw := h.Network()
+	deadline := time.Now().Add(timeout)
+	for {
+		conns := netw.ConnsToPeer(peerID)
+		connectedness := netw.Connectedness(peerID)
+		if connectedness == network.NotConnected && len(conns) == 0 {
+			logConnectTrace(trace, "waitForPeerDisconnected: peer=%s 已断开", peerID)
+			return nil
+		}
+		if err := n.runRelaySideEffectForAttempt(attemptCtx, attemptID, func() {
+			for _, conn := range conns {
+				_ = conn.Close()
+			}
+		}); err != nil {
+			return err
+		}
+		if time.Now().After(deadline) {
+			logConnectTrace(trace, "waitForPeerDisconnected: timeout peer=%s connectedness=%s conns=%d",
+				peerID,
+				connectednessToString(connectedness),
+				len(conns),
+			)
+			return nil
+		}
+		timer := time.NewTimer(peerDisconnectPollInterval)
+		select {
+		case <-timer.C:
+		case <-attemptCtx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return attemptCtx.Err()
+		}
 	}
 }
 
@@ -221,6 +300,84 @@ func shouldRetryStreamOpen(class string) bool {
 	default:
 		return false
 	}
+}
+
+func shouldRecoverProxyResponseHeader(method, path string, contentLength int64, err error) bool {
+	isReplayableProbe := method == http.MethodPost && path == "/login/checkSuper"
+	isReplayableRead := method == http.MethodGet || method == http.MethodHead
+	if err == nil || contentLength != 0 || (!isReplayableRead && !isReplayableProbe) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "stream reset") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "use of closed network connection")
+}
+
+var errProxyRecoveryCoolingDown = errors.New("proxy recovery is cooling down")
+
+// proxyRecoveryCoordinator makes concurrent proxy failures share one
+// destructive recovery attempt. A failed attempt is cooled down so request
+// fan-out cannot repeatedly clear libp2p's dial backoff.
+type proxyRecoveryCoordinator struct {
+	mu          sync.Mutex
+	inFlight    map[string]*proxyRecoveryAttempt
+	retryAfter  map[string]time.Time
+	cooldownFor time.Duration
+}
+
+type proxyRecoveryAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+func newProxyRecoveryCoordinator(cooldown time.Duration) *proxyRecoveryCoordinator {
+	return &proxyRecoveryCoordinator{cooldownFor: cooldown}
+}
+
+func (c *proxyRecoveryCoordinator) run(targetPeerID string, recoverOnce func() error) error {
+	c.mu.Lock()
+	if c.cooldownFor <= 0 {
+		c.cooldownFor = proxyRecoveryFailureCooldown
+	}
+	if c.inFlight == nil {
+		c.inFlight = make(map[string]*proxyRecoveryAttempt)
+		c.retryAfter = make(map[string]time.Time)
+	}
+	if active := c.inFlight[targetPeerID]; active != nil {
+		c.mu.Unlock()
+		<-active.done
+		return active.err
+	}
+	if retryAfter := c.retryAfter[targetPeerID]; time.Now().Before(retryAfter) {
+		c.mu.Unlock()
+		return fmt.Errorf("%w: target=%s retry_after=%s", errProxyRecoveryCoolingDown, targetPeerID, retryAfter.Format(time.RFC3339))
+	}
+
+	attempt := &proxyRecoveryAttempt{done: make(chan struct{})}
+	c.inFlight[targetPeerID] = attempt
+	c.mu.Unlock()
+
+	err := recoverOnce()
+
+	c.mu.Lock()
+	attempt.err = err
+	delete(c.inFlight, targetPeerID)
+	if err != nil {
+		c.retryAfter[targetPeerID] = time.Now().Add(c.cooldownFor)
+	} else {
+		delete(c.retryAfter, targetPeerID)
+	}
+	close(attempt.done)
+	c.mu.Unlock()
+	return err
 }
 
 func buildTargetRelayAddrs(relayInfo peer.AddrInfo, targetPeerID peer.ID) ([]multiaddr.Multiaddr, error) {
@@ -290,9 +447,12 @@ func multiaddrsToStrings(addrs []multiaddr.Multiaddr) []string {
 // 核心结构体
 // ============================================================================
 
-// MessageHandler 消息回调接口（供 Kotlin 实现）
-type MessageHandler interface {
-	OnMessage(protocol string, message string)
+// directUpgradeAttemptBinding ties asynchronous DCUtR observations to the
+// relay transaction that was active when the hole punch actually started.
+type directUpgradeAttemptBinding struct {
+	hostInstanceID      string
+	connectionAttemptID string
+	targetPeerID        string
 }
 
 // MobileNode manages the libp2p host and proxy server.
@@ -304,9 +464,37 @@ type MobileNode struct {
 	targetPeer peer.AddrInfo //目标节点信息
 	relayPeer  peer.AddrInfo // 当前连接的中继节点信息
 	mu         sync.RWMutex  // 读写锁提升并发性能
+	// connectMu serializes destructive connection side effects. It is separate
+	// from mu so libp2p dials never block state snapshots, path events, or
+	// cancellation.
+	connectMu sync.Mutex
+	// relayReconnectGate coalesces and cools down destructive relay redials.
+	// It does not own path state; doConnect remains the only producer here.
+	relayReconnectGate *relayReconnectGate
+	// proxyMu serializes proxy start/stop ownership. It may cover HTTP server
+	// I/O, while mu is limited to publishing the proxy snapshot.
+	proxyMu sync.Mutex
+	// lifecycleMu serializes real host creation and destruction. It keeps a
+	// replacement host from overlapping an old host that is still closing.
+	lifecycleMu sync.Mutex
+
+	// relayAttemptMu owns cancellation metadata independently from the state lock.
+	// Connection I/O runs under connectMu, so cancellation never waits for n.mu.
+	relayAttemptMu             sync.Mutex
+	relayAttemptID             uint64
+	relayAttemptCancel         context.CancelFunc
+	relayAttemptTransactionID  string
+	relayAttemptTargetPeerID   string
+	relayAttemptHostInstanceID string
+	// relayAttemptCancellationTerminals prevents a cancel command and the
+	// cancelled dial goroutine from publishing the same v1 terminal twice.
+	relayAttemptCancellationTerminals map[uint64]struct{}
 
 	// 消息回调处理器
 	msgHandler MessageHandler
+	// pathEventQueue is the existing /path_event bridge's internal dispatcher,
+	// not a second bridge or state store. One worker preserves delivery order.
+	pathEventQueue chan queuedPathEvent
 
 	// 代理实际绑定的端口（可能与请求端口不同，当首选端口被占用时）
 	proxyActualPort int
@@ -318,25 +506,77 @@ type MobileNode struct {
 	// Go 侧连接事务流水号，用于串联一次 doConnect 的底层日志
 	connectSequence uint64
 
+	// Proxy stream recovery is independent from the connection lock. It keeps a
+	// burst of HTTP proxy requests from serially issuing destructive reconnects.
+	proxyRecovery proxyRecoveryCoordinator
+
 	// 直连路径诊断状态。
 	// 用于区分当前公网直连是由 DCUtR 打洞建立，还是直接公网拨号建立。
-	lastHolePunchPeerID    string
-	lastHolePunchSuccess   bool
-	lastHolePunchAtUnix    int64
-	lastDirectDialPeerID   string
-	lastDirectDialSuccess  bool
-	lastDirectDialAtUnix   int64
-	activeDirectPathPeerID string
-	activeDirectPathSource string
-	activeDirectPathRemote string
-	lastPathEventTargetID  string
-	lastPathEventPrimary   string
-	lastPathEventRemote    string
-	lastPathEventStatus    string
-	lastPathEventIssue     string
-	lastPathEventDetail    string
-	lastPathEventTrigger   string
-	lastPathEventAtUnix    int64
+	lastHolePunchPeerID       string
+	lastHolePunchSuccess      bool
+	lastHolePunchAtUnix       int64
+	lastDirectDialPeerID      string
+	lastDirectDialSuccess     bool
+	lastDirectDialAtUnix      int64
+	activeDirectPathPeerID    string
+	activeDirectPathSource    string
+	activeDirectPathRemote    string
+	lastPathEventTargetID     string
+	lastPathEventPrimary      string
+	lastPathEventRemote       string
+	lastPathEventStatus       string
+	lastPathEventIssue        string
+	lastPathEventDetail       string
+	lastPathEventTrigger      string
+	lastPathEventAtUnix       int64
+	pathEventEpoch            uint64
+	pathEventSequence         atomic.Uint64
+	hostInstanceID            string
+	hostLifecycleToken        *hostLifecycleToken
+	activeTargetAttemptID     string
+	activeTargetAttemptPeerID string
+	directUpgradeBindings     map[peer.ID]directUpgradeAttemptBinding
+}
+
+func (n *MobileNode) bindDirectUpgradeLocked(
+	target peer.ID,
+) (directUpgradeAttemptBinding, bool) {
+	if target == "" || n.hostInstanceID == "" ||
+		n.activeTargetAttemptID == "" ||
+		n.activeTargetAttemptPeerID != target.String() {
+		return directUpgradeAttemptBinding{}, false
+	}
+	binding := directUpgradeAttemptBinding{
+		hostInstanceID:      n.hostInstanceID,
+		connectionAttemptID: n.activeTargetAttemptID,
+		targetPeerID:        n.activeTargetAttemptPeerID,
+	}
+	if n.directUpgradeBindings == nil {
+		n.directUpgradeBindings = make(map[peer.ID]directUpgradeAttemptBinding)
+	}
+	n.directUpgradeBindings[target] = binding
+	return binding, true
+}
+
+func (n *MobileNode) takeDirectUpgradeBindingLocked(
+	target peer.ID,
+) (directUpgradeAttemptBinding, bool) {
+	binding, ok := n.directUpgradeBindings[target]
+	if ok {
+		delete(n.directUpgradeBindings, target)
+	}
+	return binding, ok
+}
+
+func (n *MobileNode) isDirectUpgradeBindingCurrentLocked(
+	binding directUpgradeAttemptBinding,
+) bool {
+	return binding.hostInstanceID != "" &&
+		binding.hostInstanceID == n.hostInstanceID &&
+		binding.connectionAttemptID != "" &&
+		binding.connectionAttemptID == n.activeTargetAttemptID &&
+		binding.targetPeerID != "" &&
+		binding.targetPeerID == n.activeTargetAttemptPeerID
 }
 
 const directPathTraceTTL = 2 * time.Minute
@@ -397,6 +637,7 @@ func (n *MobileNode) clearDirectPathTraceForPeerLocked(target peer.ID) {
 		n.activeDirectPathSource = ""
 		n.activeDirectPathRemote = ""
 	}
+	delete(n.directUpgradeBindings, target)
 	if n.lastPathEventTargetID == targetPeerID {
 		n.lastPathEventTargetID = ""
 		n.lastPathEventPrimary = ""
@@ -409,8 +650,111 @@ func (n *MobileNode) clearDirectPathTraceForPeerLocked(target peer.ID) {
 	}
 }
 
+type hostLifecycleToken struct {
+	marker byte
+}
+
 type mobileHolePunchTracer struct {
-	node *MobileNode
+	node               *MobileNode
+	hostLifecycleToken *hostLifecycleToken
+}
+
+type directUpgradeRelayRetention uint8
+
+const (
+	noRelayRetentionDecision directUpgradeRelayRetention = iota
+	retainRelayForServiceFallback
+)
+
+// Go can prove that libp2p opened a direct connection, but it cannot prove that
+// the local HTTP proxy is usable over that connection. Keep the relay as a
+// make-before-break fallback; relay lifecycle remains host-owned.
+func decideDirectUpgradeRelayRetention(directCount, relayCount int) directUpgradeRelayRetention {
+	if directCount > 0 && relayCount > 0 {
+		return retainRelayForServiceFallback
+	}
+	return noRelayRetentionDecision
+}
+
+// classifyHolePunchProtocolError keeps the bridge diagnostic free of raw
+// multiaddrs while preserving the receiver-side reason for a DCUtR reset.
+func classifyHolePunchProtocolError(errText string) string {
+	lower := strings.ToLower(errText)
+	switch {
+	case strings.Contains(lower, "don't have any public addresses"),
+		strings.Contains(lower, "rejecting hole punch request"):
+		return "no_public_address"
+	case strings.Contains(lower, "received hole punch stream"):
+		return "non_relay_stream"
+	case strings.Contains(lower, "error attaching stream"),
+		strings.Contains(lower, "reserving memory"):
+		return "resource_rejected"
+	case strings.Contains(lower, "expected connect message to contain"):
+		return "missing_observed_address"
+	case strings.Contains(lower, "expected connect message"):
+		return "unexpected_connect"
+	case strings.Contains(lower, "failed to read message from initiator"):
+		return "protocol_read_failed"
+	case strings.Contains(lower, "failed to write connect message"):
+		return "protocol_write_failed"
+	case strings.Contains(lower, "stream reset"):
+		return "remote_stream_reset"
+	default:
+		return "unknown"
+	}
+}
+
+func summarizeHolePunchCandidateAddrs(addrs []string) string {
+	var ipv4Count, ipv6Count, tcpCount, quicCount int
+	ids := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		canonical := strings.TrimSpace(addr)
+		if canonical == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(canonical, "/ip4/"):
+			ipv4Count++
+		case strings.Contains(canonical, "/ip6/"):
+			ipv6Count++
+		}
+		if strings.Contains(canonical, "/tcp/") {
+			tcpCount++
+		}
+		if strings.Contains(canonical, "/quic-v1") {
+			quicCount++
+		}
+		digest := sha256.Sum256([]byte(canonical))
+		ids = append(ids, fmt.Sprintf("%x", digest[:6]))
+	}
+	sort.Strings(ids)
+	return fmt.Sprintf(
+		"count=%d ipv4=%d ipv6=%d tcp=%d quic=%d ids=%v",
+		len(ids),
+		ipv4Count,
+		ipv6Count,
+		tcpCount,
+		quicCount,
+		ids,
+	)
+}
+
+func classifyHolePunchEndError(errText string) string {
+	lower := strings.ToLower(strings.TrimSpace(errText))
+	switch {
+	case lower == "":
+		return "none"
+	case strings.Contains(lower, "timeout"), strings.Contains(lower, "deadline exceeded"):
+		return "timeout"
+	case strings.Contains(lower, "stream reset"), strings.Contains(lower, "connection reset"):
+		return "stream_reset"
+	case strings.Contains(lower, "context canceled"), strings.Contains(lower, "context cancelled"):
+		return "cancelled"
+	case strings.Contains(lower, "network is unreachable"), strings.Contains(lower, "no route to host"):
+		return "no_route"
+	default:
+		return "unknown"
+	}
 }
 
 func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
@@ -418,120 +762,142 @@ func (t *mobileHolePunchTracer) Trace(evt *holepunch.Event) {
 		return
 	}
 
-	t.node.mu.Lock()
-	defer t.node.mu.Unlock()
-
-	remotePeerID := ""
-	if evt.Remote != "" {
-		remotePeerID = evt.Remote.String()
-	}
-
-	switch evt.Type {
-	case holepunch.StartHolePunchEvtT:
-		startEvt, ok := evt.Evt.(*holepunch.StartHolePunchEvt)
-		if !ok {
+	var observationBinding directUpgradeAttemptBinding
+	shouldObserve := false
+	func() {
+		t.node.mu.Lock()
+		defer t.node.mu.Unlock()
+		if t.node.hostLifecycleToken != t.hostLifecycleToken {
+			directPathLogf("holepunch event ignored for stale host lifecycle")
 			return
 		}
-		directPathLogf(
-			"holepunch_start remotePeer=%s candidateAddrs=%v rtt=%s peerstore=%s",
-			remotePeerID,
-			startEvt.RemoteAddrs,
-			startEvt.RTT,
-			formatMultiaddrs(t.node.h.Peerstore().Addrs(evt.Remote)),
+
+		remotePeerID := ""
+		if evt.Remote != "" {
+			remotePeerID = evt.Remote.String()
+		}
+
+		switch evt.Type {
+		case holepunch.StartHolePunchEvtT:
+			startEvt, ok := evt.Evt.(*holepunch.StartHolePunchEvt)
+			if !ok {
+				return
+			}
+			binding, bound := t.node.bindDirectUpgradeLocked(evt.Remote)
+			logConnectTrace(
+				"holepunch",
+				"start: peer=%s attempt=%s bound=%t candidates={%s} rtt_ms=%d",
+				remotePeerID,
+				binding.connectionAttemptID,
+				bound,
+				summarizeHolePunchCandidateAddrs(startEvt.RemoteAddrs),
+				startEvt.RTT.Milliseconds(),
+			)
+		case holepunch.HolePunchAttemptEvtT:
+			attemptEvt, ok := evt.Evt.(*holepunch.HolePunchAttemptEvt)
+			if !ok {
+				return
+			}
+			binding, bound := t.node.directUpgradeBindings[evt.Remote]
+			logConnectTrace(
+				"holepunch",
+				"attempt: peer=%s attempt=%s bound=%t ordinal=%d",
+				remotePeerID,
+				binding.connectionAttemptID,
+				bound,
+				attemptEvt.Attempt,
+			)
+		case holepunch.EndHolePunchEvtT:
+			hpEvt, ok := evt.Evt.(*holepunch.EndHolePunchEvt)
+			if !ok {
+				return
+			}
+			t.node.lastHolePunchPeerID = remotePeerID
+			t.node.lastHolePunchSuccess = hpEvt.Success
+			t.node.lastHolePunchAtUnix = evt.Timestamp
+			binding, bound := t.node.takeDirectUpgradeBindingLocked(evt.Remote)
+			reason := classifyHolePunchEndError(hpEvt.Error)
+			if !hpEvt.Success && reason == "none" {
+				reason = "unknown"
+			}
+			logConnectTrace(
+				"holepunch",
+				"end: peer=%s attempt=%s bound=%t success=%t elapsed_ms=%d reason=%s",
+				remotePeerID,
+				binding.connectionAttemptID,
+				bound,
+				hpEvt.Success,
+				hpEvt.EllapsedTime.Milliseconds(),
+				reason,
+			)
+			if hpEvt.Success && bound {
+				if !t.node.isDirectUpgradeBindingCurrentLocked(binding) {
+					directPathLogf(
+						"holepunch_success ignored stale attempt=%s remotePeer=%s",
+						binding.connectionAttemptID,
+						remotePeerID,
+					)
+					return
+				}
+				t.node.emitTransportStateForAttemptLocked(
+					binding.targetPeerID,
+					"connected",
+					"none",
+					"",
+					"holepunch_success",
+					binding.connectionAttemptID,
+				)
+				observationBinding = binding
+				shouldObserve = true
+			}
+		case holepunch.DirectDialEvtT:
+			directEvt, ok := evt.Evt.(*holepunch.DirectDialEvt)
+			if !ok {
+				return
+			}
+			t.node.lastDirectDialPeerID = remotePeerID
+			t.node.lastDirectDialSuccess = directEvt.Success
+			t.node.lastDirectDialAtUnix = evt.Timestamp
+			directPathLogf(
+				"direct_dial remotePeer=%s success=%t err=%s peerstore=%s unattributed=true",
+				remotePeerID,
+				directEvt.Success,
+				directEvt.Error,
+				formatMultiaddrs(t.node.h.Peerstore().Addrs(evt.Remote)),
+			)
+			// go-libp2p exposes only a direct-dial result callback, not an
+			// observation-start callback. It therefore cannot be tied safely to an
+			// attempt after a newer transaction has started. Keep it diagnostic; a
+			// later transaction-scoped snapshot may project an actually open path.
+		case holepunch.ProtocolErrorEvtT:
+			protocolEvt, ok := evt.Evt.(*holepunch.ProtocolErrorEvt)
+			if !ok {
+				return
+			}
+			logConnectTrace(
+				"holepunch",
+				"协议接收失败: peer=%s class=%s",
+				remotePeerID,
+				classifyHolePunchProtocolError(protocolEvt.Error),
+			)
+		}
+	}()
+
+	if shouldObserve {
+		t.node.scheduleDirectUpgradeObservation(
+			evt.Remote,
+			"holepunch_success",
+			observationBinding,
 		)
-	case holepunch.EndHolePunchEvtT:
-		hpEvt, ok := evt.Evt.(*holepunch.EndHolePunchEvt)
-		if !ok {
-			return
-		}
-		t.node.lastHolePunchPeerID = remotePeerID
-		t.node.lastHolePunchSuccess = hpEvt.Success
-		t.node.lastHolePunchAtUnix = evt.Timestamp
-		if hpEvt.Success {
-			t.node.emitTransportStateAsync("", "connected", "none", "", "holepunch_success")
-			t.node.scheduleRelayPathConvergence(evt.Remote, "holepunch_success")
-		}
-	case holepunch.DirectDialEvtT:
-		directEvt, ok := evt.Evt.(*holepunch.DirectDialEvt)
-		if !ok {
-			return
-		}
-		t.node.lastDirectDialPeerID = remotePeerID
-		t.node.lastDirectDialSuccess = directEvt.Success
-		t.node.lastDirectDialAtUnix = evt.Timestamp
-		directPathLogf(
-			"direct_dial remotePeer=%s success=%t err=%s peerstore=%s",
-			remotePeerID,
-			directEvt.Success,
-			directEvt.Error,
-			formatMultiaddrs(t.node.h.Peerstore().Addrs(evt.Remote)),
-		)
-		if directEvt.Success {
-			t.node.emitTransportStateAsync("", "connected", "none", "", "direct_dial_success")
-			t.node.scheduleRelayPathConvergence(evt.Remote, "direct_dial_success")
-		}
-	case holepunch.ProtocolErrorEvtT:
-		protocolEvt, ok := evt.Evt.(*holepunch.ProtocolErrorEvt)
-		if !ok {
-			return
-		}
-		// 这类协议错误先不输出 Go 侧包装日志，避免和 libp2p 原生日志重复。
-		_ = protocolEvt
-	}
-}
-
-type PathEvent struct {
-	Type                string `json:"type"`
-	TargetPeerID        string `json:"targetPeerId"`
-	NetworkStatus       string `json:"networkStatus"`
-	Connected           bool   `json:"connected"`
-	PrimaryPath         string `json:"primaryPath"`
-	PathTruth           string `json:"pathTruth"`
-	ActivePath          string `json:"activePath"`
-	RemoteAddr          string `json:"remoteAddr"`
-	AvailablePathMask   int    `json:"availablePathMask"`
-	RelayConnectedness  string `json:"relayConnectedness"`
-	TargetConnectedness string `json:"targetConnectedness"`
-	Issue               string `json:"connectionIssue"`
-	IssueDetail         string `json:"connectionIssueDetail"`
-	Source              string `json:"source"`
-	Trigger             string `json:"trigger"`
-	EventAtUnix         int64  `json:"eventAtUnix"`
-}
-
-func pathTruthFromPrimaryPath(primary string) string {
-	switch primary {
-	case "direct_lan":
-		return "directLan"
-	case "direct_holepunch":
-		return "directHolepunch"
-	case "direct_public":
-		return "directPublic"
-	case "relay":
-		return "relay"
-	default:
-		return "none"
-	}
-}
-
-func activePathFromPrimaryPath(primary string) string {
-	switch primary {
-	case "direct_lan":
-		return "lan"
-	case "direct_holepunch":
-		return "holepunch"
-	case "direct_public":
-		return "publicDirect"
-	case "relay":
-		return "relay"
-	default:
-		return "none"
 	}
 }
 
 func classifyTransportIssue(err error) (issue string, detail string) {
 	if err == nil {
 		return "none", ""
+	}
+	if errors.Is(err, errRelayReconnectCoolingDown) {
+		return "relayUnavailable", "relay_cooldown"
 	}
 
 	errStr := err.Error()
@@ -566,94 +932,6 @@ func pathRank(primary string) int {
 	}
 }
 
-func (n *MobileNode) shouldObservePathForPeer(peerID peer.ID) bool {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	if peerID == "" {
-		return false
-	}
-	return peerID == n.targetPeer.ID || peerID == n.relayPeer.ID
-}
-
-func (n *MobileNode) emitTransportStateAsync(targetPeerID string, networkStatus string, issue string, issueDetail string, trigger string) {
-	if n == nil {
-		return
-	}
-
-	go func() {
-		n.mu.Lock()
-		n.lastPathEventTargetID = strings.TrimSpace(targetPeerID)
-		n.lastPathEventStatus = networkStatus
-		n.lastPathEventIssue = issue
-		n.lastPathEventDetail = issueDetail
-		n.lastPathEventTrigger = trigger
-		n.lastPathEventAtUnix = time.Now().UnixMilli()
-		handler := n.msgHandler
-		if handler == nil {
-			n.mu.Unlock()
-			return
-		}
-		info := n.getConnectionInfoLocked()
-		if info != nil {
-			n.lastPathEventPrimary = info.PrimaryPath
-			n.lastPathEventRemote = info.RemoteAddr
-		}
-		n.mu.Unlock()
-
-		if info == nil {
-			return
-		}
-
-		resolvedTargetID := strings.TrimSpace(targetPeerID)
-		if resolvedTargetID == "" {
-			resolvedTargetID = info.TargetPeerID
-		}
-
-		primaryPath := info.PrimaryPath
-		if primaryPath == "" || primaryPath == "disconnected" {
-			primaryPath = "disconnected"
-		}
-
-		event := PathEvent{
-			Type:                "transport_state",
-			TargetPeerID:        resolvedTargetID,
-			NetworkStatus:       networkStatus,
-			Connected:           networkStatus == "connected",
-			PrimaryPath:         primaryPath,
-			PathTruth:           pathTruthFromPrimaryPath(primaryPath),
-			ActivePath:          activePathFromPrimaryPath(primaryPath),
-			RemoteAddr:          info.RemoteAddr,
-			AvailablePathMask:   info.AvailablePathMask,
-			RelayConnectedness:  info.RelayConnectedness,
-			TargetConnectedness: info.TargetConnectedness,
-			Issue:               issue,
-			IssueDetail:         issueDetail,
-			Source:              info.DirectPathSource,
-			Trigger:             trigger,
-			EventAtUnix:         time.Now().UnixMilli(),
-		}
-		if event.Source == "" {
-			event.Source = "unknown"
-		}
-
-		payload, err := json.Marshal(event)
-		if err != nil {
-			directPathLogf("emit transport state failed marshal trigger=%s err=%v", trigger, err)
-			return
-		}
-		directPathLogf(
-			"emit transport state status=%s trigger=%s target=%s path=%s issue=%s detail=%s",
-			event.NetworkStatus,
-			event.Trigger,
-			event.TargetPeerID,
-			event.PrimaryPath,
-			event.Issue,
-			event.IssueDetail,
-		)
-		handler.OnMessage(ProtocolPathEvent, string(payload))
-	}()
-}
-
 func (n *MobileNode) nextConnectTraceLocked() string {
 	n.connectSequence++
 	return fmt.Sprintf("goconn#%d", n.connectSequence)
@@ -669,23 +947,40 @@ func logConnectTrace(trace string, format string, args ...any) {
 
 // StartHostResult 启动主机的返回结果（gomobile 兼容）
 type StartHostResult struct {
-	PeerID       string // 节点 PeerID
-	PrivKeyBytes []byte // 私钥字节（仅当 Go 端生成时有值，Flutter 需要保存）
-	IsNewKey     bool   // 是否是新生成的私钥
-	P2pPort      int    // 节点监听端口（TCP 和 UDP/QUIC 统一使用同一端口）
+	PeerID         string // 节点 PeerID
+	PrivKeyBytes   []byte // 私钥字节（仅当 Go 端生成时有值，Flutter 需要保存）
+	IsNewKey       bool   // 是否是新生成的私钥
+	P2pPort        int    // 节点监听端口（TCP 和 UDP/QUIC 统一使用同一端口）
+	HostInstanceID string // 本次 StartHost 生命周期的连接事务 host identity
+}
+
+// ConnectionCommandAckV1 confirms acceptance or rejection of a v1 command.
+// A successful cancellation is not terminal proof; the matching path event is.
+type ConnectionCommandAckV1 struct {
+	SchemaVersion       int
+	HostInstanceID      string
+	ConnectionAttemptID string
+	Accepted            bool
+	Terminal            bool
+	Reason              string
 }
 
 // NewMobileNode 会创建一个新的节点实例.
 func NewMobileNode() *MobileNode {
 	// 开启 libp2p 详细日志
 	// 建议只开启关键模块，否则日志太多会刷屏
-	os.Setenv("GOLOG_LOG_LEVEL", "relay=debug,swarm2=debug,basichost=debug,net/identify=debug,p2p/protocol/identify=debug,p2p/protocol/holepunch=debug,autonat=debug")
+	os.Setenv("GOLOG_LOG_LEVEL", "relay=debug,swarm2=debug,basichost=debug,net/identify=debug,p2p/protocol/identify=debug,p2p/protocol/holepunch=debug,observedaddrs=debug,autonat=debug")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	return &MobileNode{
-		ctx:    ctx,
-		cancel: cancel,
+	node := &MobileNode{
+		ctx:                ctx,
+		cancel:             cancel,
+		relayReconnectGate: newRelayReconnectGate(relayReconnectCooldown),
+		pathEventEpoch:     pathEventEpochCounter.Add(1),
+		pathEventQueue:     make(chan queuedPathEvent, pathEventQueueCapacity),
 	}
+	go node.runPathEventDispatcher()
+	return node
 }
 
 // StartHost 仅启动 libp2p 主机，不进行连接.
@@ -699,6 +994,8 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 			err = fmt.Errorf("StartHost panic: %v", r)
 		}
 	}()
+	n.lifecycleMu.Lock()
+	defer n.lifecycleMu.Unlock()
 
 	// ========== 强制引用，防止 gomobile DCE ==========
 	// holepunch
@@ -722,27 +1019,25 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	_ = client.DialRelayTimeout
 	_ = client.HopTagWeight
 
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	// A Flutter hot restart only reattaches the bridge capability. Rebuilding
+	// the live host here would drop streams, relay reservations, and the v1
+	// event identity even though the process-level node is still healthy.
+	n.mu.RLock()
+	existingHost := n.h
+	existingHostID := n.hostInstanceID
+	existingPort := n.tcpPort
+	n.mu.RUnlock()
+	if existingHost != nil && existingHostID != "" {
+		return &StartHostResult{
+			PeerID:         existingHost.ID().String(),
+			IsNewKey:       false,
+			P2pPort:        existingPort,
+			HostInstanceID: existingHostID,
+		}, nil
+	}
 
 	var _ = holepunch.Protocol // 这一行必须和 NewHost 在同一个 .go 文件
 	var _ = autonatv2.ServiceName
-
-	// 0. 重置Context (Fix: 必须重新生成，否则重启后 context 依然是 Canceled 状态)
-	if n.cancel != nil {
-		n.cancel() // 确保旧的被取消
-	}
-	n.ctx, n.cancel = context.WithCancel(context.Background())
-
-	// 如果节点已存在，先关闭旧节点
-	if n.h != nil {
-		fmt.Println("节点已存在，正在关闭旧节点...")
-		n.h.Close()
-		n.h = nil
-		// 重置目标节点信息
-		n.clearDirectPathTraceLocked()
-		n.targetPeer = peer.AddrInfo{}
-	}
 
 	// 处理私钥：Flutter 传入则使用，否则生成新的
 	var privKey crypto.PrivKey
@@ -775,11 +1070,16 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 
 	// 获取默认中继地址
 	relayAddrInfo := getDefaultRelayAddrInfo()
+	resourceManager, err := newMobileResourceManager(relayAddrInfo)
+	if err != nil {
+		return nil, fmt.Errorf("创建移动端资源管理器失败: %w", err)
+	}
 
-	// 使用 anet 获取当前本地 IP（Android 专用）
-	localIP := getCurrentLANIPFromAnet()
+	// Use the shared multiaddr interface view. Its Android implementation uses
+	// anet through the local go-multiaddr fork; other platforms use net.
+	localIP := getCurrentLANIPFromInterfaces()
 	setCurrentLANIP(localIP)
-	fmt.Printf("[StartHost] anet 当前内网 IP: %s\n", localIP)
+	fmt.Printf("[StartHost] 当前内网 IP: %s\n", localIP)
 
 	// 随机选择可用端口（TCP 和 UDP 统一使用同一端口）
 	p2pPort := findAvailablePortDual()
@@ -787,30 +1087,24 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	udpPort := p2pPort
 	fmt.Printf("[StartHost] 选择统一端口: %d (TCP+UDP)\n", p2pPort)
 
-	// 保存端口到结构体（用于动态添加监听地址）
-	n.tcpPort = tcpPort
-	n.udpPort = udpPort
-
-	// 构建监听地址列表：0.0.0.0 + 内网 IP
-	listenAddrs := []string{
-		fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", tcpPort),
-		fmt.Sprintf("/ip4/0.0.0.0/udp/%d/quic-v1", udpPort),
-	}
-	// 追加内网 IP 的监听地址
-	if localIP != "" {
-		listenAddrs = append(listenAddrs,
-			fmt.Sprintf("/ip4/%s/tcp/%d", localIP, tcpPort),
-			fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", localIP, udpPort),
-		)
+	// Bind each transport once on the wildcard address. AddrsFactory advertises
+	// the platform-derived LAN IP, so binding that concrete IP too only conflicts
+	// with the same TCP/UDP port during network refreshes.
+	listenerAddrs := buildWildcardListenerAddrs(tcpPort, udpPort)
+	listenAddrs := make([]string, 0, len(listenerAddrs))
+	for _, addr := range listenerAddrs {
+		listenAddrs = append(listenAddrs, addr.String())
 	}
 	fmt.Printf("[StartHost] 监听地址: %v\n", listenAddrs)
 
+	hostLifecycleToken := &hostLifecycleToken{}
 	opts := []libp2p.Option{
 		libp2p.Identity(privKey),
 		libp2p.ListenAddrStrings(listenAddrs...),
+		libp2p.ResourceManager(resourceManager),
 		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{relayAddrInfo}),
 		libp2p.EnableHolePunching(
-			holepunch.WithTracer(&mobileHolePunchTracer{node: n}),
+			holepunch.WithTracer(&mobileHolePunchTracer{node: n, hostLifecycleToken: hostLifecycleToken}),
 		),
 
 		libp2p.EnableAutoNATv2(),
@@ -822,7 +1116,10 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 			currentLANIP := getCurrentLANIP()
 			removedLocalAddrs := make([]string, 0)
 			injectedLocalAddrs := make([]string, 0)
-			listenerState := getListenerTransportState(addrs, n.h, tcpPort, udpPort)
+			// The factory is called by libp2p while a host is being constructed.
+			// Its input already contains the listener addresses, so reading n.h here
+			// would race a later host lifecycle replacement.
+			listenerState := getListenerTransportState(addrs, nil, tcpPort, udpPort)
 
 			if logEnabled {
 				fmt.Printf("[AddrsFactory] 当前 LAN IP: %s\n", currentLANIP)
@@ -884,23 +1181,48 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		}),
 	}
 
-	// 创建libp2p主机
+	// Build the host without n.mu. lifecycleMu prevents Stop or another
+	// StartHost from overlapping this external operation.
+	hostCtx, hostCancel := context.WithCancel(context.Background())
 	h, err := libp2p.New(opts...)
 	if err != nil {
+		hostCancel()
+		_ = resourceManager.Close()
 		return nil, fmt.Errorf("创建主机失败: %v", err)
 	}
-	n.h = h
 
-	fmt.Printf("App Host 启动成功. 节点ID: %s\n", n.h.ID().String())
-	for _, addr := range n.h.Addrs() {
+	// Publish the complete lifecycle snapshot atomically after construction.
+	n.mu.Lock()
+	if n.h != nil || n.hostInstanceID != "" {
+		n.mu.Unlock()
+		hostCancel()
+		_ = h.Close()
+		return nil, fmt.Errorf("host lifecycle changed while creating a new host")
+	}
+	previousCancel := n.cancel
+	n.h = h
+	n.ctx = hostCtx
+	n.cancel = hostCancel
+	n.hostLifecycleToken = hostLifecycleToken
+	n.tcpPort = tcpPort
+	n.udpPort = udpPort
+	n.resetTransportContractForNewHostLocked()
+	hostInstanceID := n.hostInstanceID
+	n.mu.Unlock()
+	if previousCancel != nil {
+		previousCancel()
+	}
+
+	fmt.Printf("App Host 启动成功. 节点ID: %s\n", h.ID().String())
+	for _, addr := range h.Addrs() {
 		fmt.Printf("节点监听地址: %s\n", addr.String())
 	}
 
-	n.registerNetworkDiagnostics()
-	n.registerEventBusDiagnostics()
+	n.registerNetworkDiagnostics(h)
+	n.registerEventBusDiagnostics(h, hostCtx)
 
 	fmt.Printf("=== 协议检查开始 ===\n")
-	protocols := n.h.Mux().Protocols()
+	protocols := h.Mux().Protocols()
 	fmt.Printf("libp2p支持的协议总数: %d\n", len(protocols))
 
 	for i, p := range protocols {
@@ -913,13 +1235,14 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	}
 
 	// 注册 StreamHandler（接收 NAS 主动推送的消息）
-	n.registerStreamHandlers()
+	n.registerStreamHandlers(h)
 
 	return &StartHostResult{
-		PeerID:       n.h.ID().String(),
-		PrivKeyBytes: newPrivKeyBytes,
-		IsNewKey:     isNewKey,
-		P2pPort:      p2pPort,
+		PeerID:         h.ID().String(),
+		PrivKeyBytes:   newPrivKeyBytes,
+		IsNewKey:       isNewKey,
+		P2pPort:        p2pPort,
+		HostInstanceID: hostInstanceID,
 	}, nil
 }
 
@@ -969,15 +1292,39 @@ func (n *MobileNode) ClearPublicAddrCache() {
 	fmt.Println("ClearPublicAddrCache: no-op")
 }
 
-func (n *MobileNode) refreshListenAddrsOnlyLocked(trace string, beforeLANIP string, localIP string) error {
-	beforeAdvertised := n.h.Addrs()
-	beforeLocalAdvertised := filterLocalAdvertisedListenerAddrs(beforeAdvertised, n.tcpPort, n.udpPort)
+func refreshListenAddrsOnly(
+	h host.Host,
+	tcpPort int,
+	udpPort int,
+	trace string,
+	beforeLANIP string,
+	resolveLANIP func() string,
+) error {
+	return refreshListenAddrsOnlyWith(
+		h,
+		tcpPort,
+		udpPort,
+		trace,
+		beforeLANIP,
+		resolveLANIP,
+		refreshConcreteLANListeners,
+	)
+}
 
-	fmt.Printf("[RefreshListenAddrs] anet 当前内网 IP: %s\n", localIP)
+func refreshListenAddrsOnlyWith(
+	h host.Host,
+	tcpPort int,
+	udpPort int,
+	trace string,
+	beforeLANIP string,
+	resolveLANIP func() string,
+	refreshListeners func(host.Host, int, int, string) error,
+) error {
+	beforeAdvertised := h.Addrs()
+	beforeLocalAdvertised := filterLocalAdvertisedListenerAddrs(beforeAdvertised, tcpPort, udpPort)
 	fmt.Printf("[RefreshListenAddrs] 旧 LAN IP: %s\n", beforeLANIP)
-	fmt.Printf("[RefreshListenAddrs] 新 LAN IP: %s\n", getCurrentLANIP())
 
-	currentAddrs := n.h.Network().ListenAddresses()
+	currentAddrs := h.Network().ListenAddresses()
 	fmt.Printf("[RefreshListenAddrs] 当前监听地址: %v\n", currentAddrs)
 	fmt.Printf(
 		"[RefreshListenAddrs] 准备同步真实监听集合与地址广播；当前监听地址数量: %d\n",
@@ -986,47 +1333,44 @@ func (n *MobileNode) refreshListenAddrsOnlyLocked(trace string, beforeLANIP stri
 	for i, addr := range currentAddrs {
 		fmt.Printf("[RefreshListenAddrs] 监听[%d]: %s\n", i, addr.String())
 	}
-	listenerState := getListenerTransportState(currentAddrs, n.h, n.tcpPort, n.udpPort)
+	listenerState := getListenerTransportState(currentAddrs, h, tcpPort, udpPort)
 	fmt.Printf("[RefreshListenAddrs] 当前监听快照: %s\n", listenerState.DebugString())
-	n.logLocalAddrDiagnosticsLocked(trace, "before_listener_soft_reset")
+	logLocalAddrDiagnosticsForHost(trace, "before_listener_soft_reset", h, tcpPort, udpPort)
 
-	if err := n.refreshConcreteLANListenersLocked(trace, beforeLANIP, localIP); err != nil {
-		fmt.Printf("[RefreshListenAddrs] listener soft reset 失败: %v\n", err)
+	if err := refreshListeners(h, tcpPort, udpPort, trace); err != nil {
+		return fmt.Errorf("refresh listener baseline: %w", err)
 	}
-	n.logLocalAddrDiagnosticsLocked(trace, "after_listener_soft_reset")
+	logLocalAddrDiagnosticsForHost(trace, "after_listener_soft_reset", h, tcpPort, udpPort)
 
-	afterAdvertised := n.h.Addrs()
-	afterLocalAdvertised := filterLocalAdvertisedListenerAddrs(afterAdvertised, n.tcpPort, n.udpPort)
+	// Listener recovery only restores wildcard sockets. Resolve the Android
+	// interface address afterwards so a slow reset cannot publish the IP that
+	// belonged to the network at method entry.
+	localIP := resolveLANIP()
+	setCurrentLANIP(localIP)
+	fmt.Printf("[RefreshListenAddrs] anet 完成时内网 IP: %s\n", localIP)
+	fmt.Printf("[RefreshListenAddrs] 新 LAN IP: %s\n", getCurrentLANIP())
+
+	afterAdvertised := h.Addrs()
+	afterLocalAdvertised := filterLocalAdvertisedListenerAddrs(afterAdvertised, tcpPort, udpPort)
 	addedLocal, removedLocal := diffStringSets(afterLocalAdvertised, beforeLocalAdvertised)
 	fmt.Printf("[RefreshListenAddrs] 刷新前本地广播地址: %v\n", beforeLocalAdvertised)
 	fmt.Printf("[RefreshListenAddrs] 刷新后本地广播地址: %v\n", afterLocalAdvertised)
 	fmt.Printf("[RefreshListenAddrs] 新增的本地广播地址: %v\n", addedLocal)
 	fmt.Printf("[RefreshListenAddrs] 被清理的旧本地广播地址: %v\n", removedLocal)
 	fmt.Printf("[RefreshListenAddrs] 刷新后完整广播地址: %s\n", formatMultiaddrs(afterAdvertised))
-	n.logLocalAddrDiagnosticsLocked(trace, "after_refresh_complete")
+	if err := emitAdvertisedAddrUpdate(h, beforeAdvertised, afterAdvertised); err != nil {
+		return fmt.Errorf("publish advertised address update: %w", err)
+	}
+	logLocalAddrDiagnosticsForHost(trace, "after_refresh_complete", h, tcpPort, udpPort)
 	return nil
 }
 
-func (n *MobileNode) resetConnectionsForNetworkChangeLocked(trace string) {
-	if n.targetPeer.ID != "" {
-		fmt.Printf("[RefreshListenAddrs] 清理目标旧状态: peer=%s peerstore=%s\n",
-			n.targetPeer.ID,
-			formatMultiaddrs(n.h.Peerstore().Addrs(n.targetPeer.ID)),
-		)
-		n.forceDisconnectPeer(n.targetPeer.ID, trace)
-		n.waitForPeerDisconnected(n.targetPeer.ID, trace, peerDisconnectTimeout)
-		n.clearPeerBackoff(n.targetPeer.ID)
-		n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
-	}
-	if n.relayPeer.ID != "" {
-		fmt.Printf("[RefreshListenAddrs] 清理中继旧状态: peer=%s peerstore=%s\n",
-			n.relayPeer.ID,
-			formatMultiaddrs(n.h.Peerstore().Addrs(n.relayPeer.ID)),
-		)
-		n.forceDisconnectPeer(n.relayPeer.ID, trace)
-		n.waitForPeerDisconnected(n.relayPeer.ID, trace, peerDisconnectTimeout)
-		n.clearPeerBackoff(n.relayPeer.ID)
-	}
+// hasUsableTargetConnection keeps relay-only state from being mistaken for a
+// usable NAS path. A circuit relay is limited but still valid when it owns an
+// actual target connection.
+func hasUsableTargetConnection(connectedness network.Connectedness, connCount int) bool {
+	return connCount > 0 &&
+		(connectedness == network.Connected || connectedness == network.Limited)
 }
 
 // IsConnected 检查是否已连接到目标节点
@@ -1043,40 +1387,67 @@ func (n *MobileNode) IsConnected() (connected bool) {
 	if n.h == nil || n.targetPeer.ID == "" {
 		return false
 	}
-	// 检查与目标节点的连接状态
-	// 中继连接可能是 Limited 状态，也算连接成功
-	connectedness := n.h.Network().Connectedness(n.targetPeer.ID)
-	return connectedness == network.Connected || connectedness == network.Limited
+	network := n.h.Network()
+	return hasUsableTargetConnection(
+		network.Connectedness(n.targetPeer.ID),
+		len(network.ConnsToPeer(n.targetPeer.ID)),
+	)
 }
 
 // RefreshListenAddrs 刷新监听地址（网络变化时调用）
 // 获取当前内网 IP，动态添加新的监听地址
 // 用于 WiFi 断开重连后重新监听新的内网 IP
 func (n *MobileNode) RefreshListenAddrs() (err error) {
+	return n.refreshListenAddrs(false)
+}
+
+// RefreshListenAddrsForNetworkChange refreshes advertised addresses and
+// rotates only the wildcard TCP listener. The host and established
+// connections remain alive while the TCP reuseport dialer is rebuilt for the
+// new Android network generation.
+func (n *MobileNode) RefreshListenAddrsForNetworkChange() (err error) {
+	return n.refreshListenAddrs(true)
+}
+
+func (n *MobileNode) refreshListenAddrs(rebindTCP bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			logRecoveredPanic("RefreshListenAddrs", r)
 			err = fmt.Errorf("RefreshListenAddrs panic: %v", r)
 		}
 	}()
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.lifecycleMu.Lock()
+	defer n.lifecycleMu.Unlock()
+	n.mu.RLock()
+	h := n.h
+	tcpPort := n.tcpPort
+	udpPort := n.udpPort
+	n.mu.RUnlock()
 
-	if n.h == nil {
+	if h == nil {
 		return fmt.Errorf("节点未启动")
 	}
 
-	if n.tcpPort == 0 || n.udpPort == 0 {
+	if tcpPort == 0 || udpPort == 0 {
 		return fmt.Errorf("端口未初始化")
 	}
 
 	beforeLANIP := getCurrentLANIP()
-	localIP := getCurrentLANIPFromAnet()
-	setCurrentLANIP(localIP)
-	if err := n.refreshListenAddrsOnlyLocked("refresh_listen_addrs", beforeLANIP, localIP); err != nil {
+	refreshListeners := refreshConcreteLANListeners
+	if rebindTCP {
+		refreshListeners = refreshConcreteLANListenersForNetworkChange
+	}
+	if err := refreshListenAddrsOnlyWith(
+		h,
+		tcpPort,
+		udpPort,
+		"refresh_listen_addrs",
+		beforeLANIP,
+		getCurrentLANIPFromInterfaces,
+		refreshListeners,
+	); err != nil {
 		return err
 	}
-	n.resetConnectionsForNetworkChangeLocked("refresh_listen_addrs")
 
 	return nil
 }
@@ -1252,6 +1623,64 @@ func classifyConnRemote(addr multiaddr.Multiaddr) string {
 	return "direct_unknown"
 }
 
+// targetPathSnapshot is the single transport truth projection for the target
+// peer. It is derived only from currently open libp2p connections, never from
+// peerstore candidates or a past hole-punch tracer event.
+type targetPathSnapshot struct {
+	primaryPath       string
+	remoteAddr        string
+	availablePathMask int
+}
+
+func deriveTargetPathSnapshot(remoteAddrs []multiaddr.Multiaddr) targetPathSnapshot {
+	snapshot := targetPathSnapshot{primaryPath: "disconnected"}
+	var relayAddr, lanAddr, directAddr string
+
+	for _, remoteAddr := range remoteAddrs {
+		if remoteAddr == nil {
+			continue
+		}
+		switch classifyConnRemote(remoteAddr) {
+		case "relay":
+			if relayAddr == "" {
+				relayAddr = remoteAddr.String()
+			}
+		case "direct_lan":
+			if lanAddr == "" {
+				lanAddr = remoteAddr.String()
+			}
+		default:
+			if directAddr == "" {
+				directAddr = remoteAddr.String()
+			}
+		}
+	}
+
+	if lanAddr != "" {
+		snapshot.availablePathMask |= 1
+	}
+	if directAddr != "" {
+		snapshot.availablePathMask |= 2
+	}
+	if relayAddr != "" {
+		snapshot.availablePathMask |= 4
+	}
+
+	switch {
+	case lanAddr != "":
+		snapshot.primaryPath = "direct_lan"
+		snapshot.remoteAddr = lanAddr
+	case directAddr != "":
+		snapshot.primaryPath = "direct_public"
+		snapshot.remoteAddr = directAddr
+	case relayAddr != "":
+		snapshot.primaryPath = "relay"
+		snapshot.remoteAddr = relayAddr
+	}
+
+	return snapshot
+}
+
 func describeConn(conn network.Conn) string {
 	if conn == nil {
 		return "conn=nil"
@@ -1306,12 +1735,12 @@ func (n *MobileNode) logObservedPeerConnChange(event string, conn network.Conn) 
 	)
 }
 
-func (n *MobileNode) registerNetworkDiagnostics() {
-	if n == nil || n.h == nil || n.h.Network() == nil {
+func (n *MobileNode) registerNetworkDiagnostics(h host.Host) {
+	if n == nil || h == nil || h.Network() == nil {
 		return
 	}
 
-	n.h.Network().Notify(&network.NotifyBundle{
+	h.Network().Notify(&network.NotifyBundle{
 		ConnectedF: func(_ network.Network, conn network.Conn) {
 			// libp2p 可能在 Connect 流程内部同步触发该回调。
 			// 这里如果直接取 n.mu 的读锁，可能与 doConnect 持有的写锁相互阻塞。
@@ -1324,12 +1753,12 @@ func (n *MobileNode) registerNetworkDiagnostics() {
 	})
 }
 
-func (n *MobileNode) registerEventBusDiagnostics() {
-	if n == nil || n.h == nil {
+func (n *MobileNode) registerEventBusDiagnostics(h host.Host, hostCtx context.Context) {
+	if n == nil || h == nil || hostCtx == nil {
 		return
 	}
 
-	bus := n.h.EventBus()
+	bus := h.EventBus()
 	if bus == nil {
 		return
 	}
@@ -1348,7 +1777,7 @@ func (n *MobileNode) registerEventBusDiagnostics() {
 		defer sub.Close()
 		for {
 			select {
-			case <-n.ctx.Done():
+			case <-hostCtx.Done():
 				return
 			case raw, ok := <-sub.Out():
 				if !ok {
@@ -1422,21 +1851,21 @@ func addrActionToString(action event.AddrAction) string {
 	}
 }
 
-func (n *MobileNode) logLocalAddrDiagnosticsLocked(trace string, stage string) {
-	if n == nil || n.h == nil || n.h.Network() == nil {
+func logLocalAddrDiagnosticsForHost(trace string, stage string, h host.Host, tcpPort int, udpPort int) {
+	if h == nil || h.Network() == nil {
 		logConnectTrace(trace, "local addr diag[%s]: host unavailable", stage)
 		return
 	}
 
-	hostAddrs := multiaddr.Unique(n.h.Addrs())
-	listenAddrs := multiaddr.Unique(n.h.Network().ListenAddresses())
-	listenerState := getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort)
+	hostAddrs := multiaddr.Unique(h.Addrs())
+	listenAddrs := multiaddr.Unique(h.Network().ListenAddresses())
+	listenerState := getListenerTransportState(nil, h, tcpPort, udpPort)
 
 	allAddrs := []multiaddr.Multiaddr(nil)
 	reachable := []multiaddr.Multiaddr(nil)
 	unreachable := []multiaddr.Multiaddr(nil)
 	unknown := []multiaddr.Multiaddr(nil)
-	if bh, ok := n.h.(*basichost.BasicHost); ok {
+	if bh, ok := h.(*basichost.BasicHost); ok {
 		allAddrs = multiaddr.Unique(bh.AllAddrs())
 		reachable, unreachable, unknown = bh.ConfirmedAddrs()
 		reachable = multiaddr.Unique(reachable)
@@ -1459,6 +1888,14 @@ func (n *MobileNode) logLocalAddrDiagnosticsLocked(trace string, stage string) {
 		formatMultiaddrs(unreachable),
 		formatMultiaddrs(unknown),
 	)
+}
+
+func (n *MobileNode) logLocalAddrDiagnosticsLocked(trace string, stage string) {
+	if n == nil {
+		logConnectTrace(trace, "local addr diag[%s]: node unavailable", stage)
+		return
+	}
+	logLocalAddrDiagnosticsForHost(trace, stage, n.h, n.tcpPort, n.udpPort)
 }
 
 func formatMultiaddrs(addrs []multiaddr.Multiaddr) string {
@@ -1524,6 +1961,15 @@ func (n *MobileNode) rememberDirectPathSourceLocked(target peer.ID, remoteAddr s
 	n.activeDirectPathRemote = remoteAddr
 }
 
+// primaryPathForDirectSource preserves the difference between a confirmed
+// DCUtR result and a direct connection whose origin cannot be proven.
+func primaryPathForDirectSource(source string) string {
+	if source == "holepunch" {
+		return "direct_holepunch"
+	}
+	return "direct_public"
+}
+
 func (n *MobileNode) logConnectionSnapshot(prefix string) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
@@ -1585,89 +2031,50 @@ func (n *MobileNode) getConnectionInfoLocked() *ConnectionInfo {
 	info.LastEventTrigger = n.lastPathEventTrigger
 	info.LastEventAtUnix = n.lastPathEventAtUnix
 
-	// 获取连接状态
-	connectedness := n.h.Network().Connectedness(n.targetPeer.ID)
+	// A peerstore candidate or a relay-server connection is not a target path.
+	// Project path state from the target's currently open libp2p connections.
+	network := n.h.Network()
+	connectedness := network.Connectedness(n.targetPeer.ID)
 	info.Connectedness = connectednessToString(connectedness)
-	if connectedness != network.Connected && connectedness != network.Limited {
-		info.DebugSummary = n.connectionDebugSummaryLocked()
-		return info
-	}
-
-	// 获取与目标节点的所有连接
-	conns := n.h.Network().ConnsToPeer(n.targetPeer.ID)
+	conns := network.ConnsToPeer(n.targetPeer.ID)
 	info.TargetConnCount = len(conns)
-	if len(conns) == 0 {
+	if !hasUsableTargetConnection(connectedness, len(conns)) {
 		info.DebugSummary = n.connectionDebugSummaryLocked()
 		return info
 	}
 
-	// 分析连接类型（优先级：内网直连 > 公网直连 > 中继）
-	// 可能同时存在多个连接（如中继 + 直连），需要找到最优的
-	var relayAddr, lanAddr, directAddr string
-
+	remoteAddrs := make([]multiaddr.Multiaddr, 0, len(conns))
 	for _, conn := range conns {
-		remoteMA := conn.RemoteMultiaddr()
-		remoteAddr := remoteMA.String()
-
-		// 1. 中继连接（优先级最低）
-		if strings.Contains(remoteAddr, "p2p-circuit") {
-			if relayAddr == "" {
-				relayAddr = remoteAddr
-			}
-			continue
-		}
-
-		// 2. 内网直连（优先级最高）
-		if ip, err := manet.ToIP(remoteMA); err == nil && ip.IsPrivate() {
-			lanAddr = remoteAddr
-			break // 内网直连是最优的，直接退出
-		}
-
-		// 3. 公网直连（打洞成功，优先级次高）
-		if directAddr == "" {
-			directAddr = remoteAddr
+		if conn != nil && conn.RemoteMultiaddr() != nil {
+			remoteAddrs = append(remoteAddrs, conn.RemoteMultiaddr())
 		}
 	}
+	path := deriveTargetPathSnapshot(remoteAddrs)
 
-	// 根据优先级设置最终类型
-	switch {
-	case lanAddr != "":
+	switch path.primaryPath {
+	case "direct_lan":
 		info.Type = "direct_lan"
-		info.RemoteAddr = lanAddr
+		info.RemoteAddr = path.remoteAddr
 		info.IsLan = true
-	case directAddr != "":
+	case "direct_public":
 		info.DirectPathSource = n.resolveDirectPathSourceLocked(n.targetPeer.ID)
 		if info.DirectPathSource == "unknown" &&
 			n.activeDirectPathPeerID == info.TargetPeerID &&
-			n.activeDirectPathRemote == directAddr &&
+			n.activeDirectPathRemote == path.remoteAddr &&
 			(n.activeDirectPathSource == "holepunch" || n.activeDirectPathSource == "direct_dial") {
 			info.DirectPathSource = n.activeDirectPathSource
 		}
-		// ForceReachabilityPrivate 模式下，所有公网直连通道都是 DCUtR 打洞建立的，
-		// 即使 DirectPathSource 为 "unknown"（追踪数据因重连被清除），也应标记为打洞直连。
-		if info.DirectPathSource == "holepunch" || info.DirectPathSource == "unknown" {
-			info.Type = "direct_holepunch"
-		} else {
-			info.Type = "direct_public"
-		}
-		info.RemoteAddr = directAddr
-		n.rememberDirectPathSourceLocked(n.targetPeer.ID, directAddr, info.DirectPathSource)
-	case relayAddr != "":
+		info.Type = primaryPathForDirectSource(info.DirectPathSource)
+		info.RemoteAddr = path.remoteAddr
+		n.rememberDirectPathSourceLocked(n.targetPeer.ID, path.remoteAddr, info.DirectPathSource)
+	case "relay":
 		info.Type = "relay"
-		info.RemoteAddr = relayAddr
+		info.RemoteAddr = path.remoteAddr
 		info.IsRelay = true
 	}
 
 	info.PrimaryPath = info.Type
-	if lanAddr != "" {
-		info.AvailablePathMask |= 1
-	}
-	if directAddr != "" {
-		info.AvailablePathMask |= 2
-	}
-	if relayAddr != "" {
-		info.AvailablePathMask |= 4
-	}
+	info.AvailablePathMask = path.availablePathMask
 
 	info.DebugSummary = n.connectionDebugSummaryLocked()
 	directPathLogf(
@@ -1721,12 +2128,29 @@ func (n *MobileNode) StartProxy(proxyPort int) (actualPort int, err error) {
 			err = fmt.Errorf("StartProxy panic: %v", r)
 		}
 	}()
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	// Proxy ownership is part of the real host lifecycle. Serializing here
+	// prevents a concurrent StartProxy from recreating a listener after Stop has
+	// already completed its one proxy shutdown pass.
+	n.lifecycleMu.Lock()
+	defer n.lifecycleMu.Unlock()
 
-	if n.proxySrv != nil {
+	n.mu.RLock()
+	hostRunning := n.h != nil && n.hostInstanceID != ""
+	n.mu.RUnlock()
+	if !hostRunning {
+		return 0, fmt.Errorf("proxy requires a running host")
+	}
+
+	n.proxyMu.Lock()
+	defer n.proxyMu.Unlock()
+
+	n.mu.RLock()
+	existingProxyPort := n.proxyActualPort
+	proxyRunning := n.proxySrv != nil
+	n.mu.RUnlock()
+	if proxyRunning {
 		fmt.Println("Proxy already started")
-		return n.proxyActualPort, nil
+		return existingProxyPort, nil
 	}
 
 	// 尝试绑定端口，如果被占用则递增尝试
@@ -1737,7 +2161,12 @@ func (n *MobileNode) StartProxy(proxyPort int) (actualPort int, err error) {
 		addr := fmt.Sprintf("127.0.0.1:%d", candidatePort)
 		listener, err = net.Listen("tcp", addr)
 		if err == nil {
-			boundPort = candidatePort
+			tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+			if !ok || tcpAddr.Port <= 0 {
+				_ = listener.Close()
+				return 0, fmt.Errorf("proxy listener did not expose a TCP port")
+			}
+			boundPort = tcpAddr.Port
 			if i > 0 {
 				fmt.Printf("[Proxy] 首选端口 %d 被占用，使用备选端口: %d\n", proxyPort, boundPort)
 			}
@@ -1754,10 +2183,8 @@ func (n *MobileNode) StartProxy(proxyPort int) (actualPort int, err error) {
 		return 0, fmt.Errorf("proxy 端口绑定失败: 端口 %d-%d 均被占用", proxyPort, proxyPort+proxyPortFallbackAttempts-1)
 	}
 
-	n.proxyActualPort = boundPort
-
 	// 构造本地 HTTP 代理服务器，配置合理的超时以提升健壮性
-	n.proxySrv = &http.Server{
+	server := &http.Server{
 		ReadTimeout:  30 * time.Second,  // 读取请求头/体超时
 		WriteTimeout: 120 * time.Second, // 写响应体超时（允许长传输）
 		IdleTimeout:  90 * time.Second,  // 空闲连接超时
@@ -1774,11 +2201,23 @@ func (n *MobileNode) StartProxy(proxyPort int) (actualPort int, err error) {
 			n.handleProxyRequest(w, r)
 		}),
 	}
+	n.mu.Lock()
+	// proxyMu makes this a defensive check for future callers that may publish
+	// a proxy without using StartProxy.
+	if n.proxySrv != nil {
+		existingPort := n.proxyActualPort
+		n.mu.Unlock()
+		_ = listener.Close()
+		return existingPort, nil
+	}
+	n.proxyActualPort = boundPort
+	n.proxySrv = server
+	n.mu.Unlock()
 
 	fmt.Printf("[Proxy] 启动成功，监听端口: %d\n", boundPort)
 
 	go func() {
-		if err := n.proxySrv.Serve(listener); err != nil && err != http.ErrServerClosed {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			fmt.Printf("Proxy server failed: %v\n", err)
 		}
 	}()
@@ -1793,20 +2232,24 @@ func (n *MobileNode) StopProxy() (err error) {
 			err = fmt.Errorf("StopProxy panic: %v", r)
 		}
 	}()
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.proxyMu.Lock()
+	defer n.proxyMu.Unlock()
 
-	if n.proxySrv == nil {
+	n.mu.Lock()
+	server := n.proxySrv
+	n.proxySrv = nil
+	n.proxyActualPort = 0
+	n.mu.Unlock()
+	if server == nil {
 		return nil
 	}
 	fmt.Println("关闭 HTTP 代理服务器...")
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
-	if err := n.proxySrv.Shutdown(shutdownCtx); err != nil {
+	if err := server.Shutdown(shutdownCtx); err != nil {
 		fmt.Printf("优雅关闭代理超时，强制关闭: %v\n", err)
-		n.proxySrv.Close()
+		_ = server.Close()
 	}
-	n.proxySrv = nil
 	fmt.Println("HTTP 代理已停止")
 	return nil
 }
@@ -1856,7 +2299,7 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	openDone := time.Now()
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	// 取消超时限制（大文件传输）
 	stream.SetDeadline(time.Time{})
@@ -1872,13 +2315,51 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 	writeDone := time.Now()
 	// fmt.Printf("stream流程 2结束写流 rid=%d\n", rid)
 
-	// 读取响应阶段
-	stream.SetReadDeadline(time.Now().Add(300 * time.Second))
+	// A stale relay stream must not keep the controlled connection probe waiting
+	// behind Flutter's client timeout. Do not apply this short budget to business
+	// requests or uploads.
+	responseHeaderTimeout := proxyResponseHeaderTimeout(r.Method, r.URL.Path)
+	stream.SetReadDeadline(time.Now().Add(responseHeaderTimeout))
 
 	// fmt.Printf("stream流程 3开始读取响应 rid=%d...\n", rid)
 	respStart := time.Now()
 	resp, err := http.ReadResponse(bufio.NewReader(stream), r)
+	if err != nil && shouldRecoverProxyResponseHeader(r.Method, r.URL.Path, r.ContentLength, err) {
+		fmt.Printf("[Proxy] rid=%d 响应头前传输失败，安全请求执行一次受控恢复: %v\n", rid, err)
+		failedConn := stream.Conn()
+		_ = stream.Close()
+		if retireFailedDirectConnForProxyFallback(h, targetPeer.ID, failedConn) {
+			n.emitProxyRelayFallbackObservation(h, targetPeer.ID)
+		}
+		retryStream, retryResp, retryErr := n.retryProxyResponseHeader(
+			h,
+			targetPeer,
+			proto,
+			r,
+			rid,
+			responseHeaderTimeout,
+		)
+		if retryErr == nil {
+			stream = retryStream
+			resp = retryResp
+			err = nil
+			writeDone = time.Now()
+			respStart = writeDone
+			fmt.Printf("[Proxy] rid=%d 响应头恢复重试成功\n", rid)
+		} else {
+			err = fmt.Errorf("response header recovery failed after initial error %v: %w", err, retryErr)
+		}
+	}
 	if err != nil {
+		fmt.Printf(
+			"[Proxy] response header failed rid=%d method=%s path=%s wait_ms=%d budget_ms=%d err=%v\n",
+			rid,
+			r.Method,
+			r.URL.Path,
+			time.Since(respStart).Milliseconds(),
+			responseHeaderTimeout.Milliseconds(),
+			err,
+		)
 		http.Error(w, fmt.Sprintf("failed to read response: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -1886,12 +2367,9 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 	// fmt.Printf("stream流程 4结束读取响应 rid=%d status=%s\n", rid, resp.Status)
 	defer resp.Body.Close()
 
-	// 复制响应头
-	for k, v := range resp.Header {
-		for _, vv := range v {
-			w.Header().Add(k, vv)
-		}
-	}
+	// Never forward connection-scoped headers from the libp2p stream to the
+	// local HTTP client. ResponseWriter owns framing and keep-alive semantics.
+	copyProxyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
 	// 复制响应体
@@ -1922,19 +2400,196 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 	)
 }
 
-func (n *MobileNode) openStreamWithRecovery(h host.Host, targetPeer peer.AddrInfo, proto string, rid int64, contentLength int64) (network.Stream, error) {
-	openStream := func(currHost host.Host, currTarget peer.AddrInfo) (network.Stream, error) {
-		timeout := 30 * time.Second
-		if contentLength > 10*1024*1024 {
-			timeout = 1 * time.Minute
+var proxyHopByHopResponseHeaders = map[string]struct{}{
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"te":                  {},
+	"trailer":             {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+}
+
+func copyProxyResponseHeaders(destination http.Header, source http.Header) {
+	connectionTokens := make(map[string]struct{})
+	for _, value := range source.Values("Connection") {
+		for _, token := range strings.Split(value, ",") {
+			if name := strings.ToLower(strings.TrimSpace(token)); name != "" {
+				connectionTokens[name] = struct{}{}
+			}
 		}
-		streamCtx, streamCancel := context.WithTimeout(context.Background(), timeout)
-		defer streamCancel()
-		return currHost.NewStream(
-			network.WithAllowLimitedConn(streamCtx, proto),
-			currTarget.ID,
-			protocol.ID(proto),
-		)
+	}
+	for name, values := range source {
+		lowerName := strings.ToLower(name)
+		if _, isHopByHop := proxyHopByHopResponseHeaders[lowerName]; isHopByHop {
+			continue
+		}
+		if _, isConnectionScoped := connectionTokens[lowerName]; isConnectionScoped {
+			continue
+		}
+		for _, value := range values {
+			destination.Add(name, value)
+		}
+	}
+}
+
+// retireFailedDirectConnForProxyFallback removes only the direct connection
+// that just failed a safely replayable request. Swarm.NewStream otherwise keeps
+// selecting the same half-open direct connection even while a healthy circuit
+// is available. Never retire the circuit itself or a connection for another
+// peer.
+func retireFailedDirectConnForProxyFallback(
+	h host.Host,
+	targetPeerID peer.ID,
+	failedConn network.Conn,
+) bool {
+	if h == nil || h.Network() == nil || targetPeerID == "" || failedConn == nil ||
+		failedConn.RemotePeer() != targetPeerID || failedConn.RemoteMultiaddr() == nil ||
+		strings.Contains(failedConn.RemoteMultiaddr().String(), "p2p-circuit") {
+		return false
+	}
+
+	foundFailedConn := false
+	hasRelayFallback := false
+	for _, conn := range h.Network().ConnsToPeer(targetPeerID) {
+		if conn == nil || conn.RemoteMultiaddr() == nil {
+			continue
+		}
+		if conn == failedConn {
+			foundFailedConn = true
+		}
+		if strings.Contains(conn.RemoteMultiaddr().String(), "p2p-circuit") {
+			hasRelayFallback = true
+		}
+	}
+	if !foundFailedConn || !hasRelayFallback {
+		return false
+	}
+
+	if err := failedConn.Close(); err != nil {
+		fmt.Printf("[Proxy] 淘汰失败 direct connection 失败 target=%s err=%v\n", targetPeerID, err)
+		return false
+	}
+	fmt.Printf("[Proxy] 已淘汰失败 direct connection，保留 relay fallback target=%s\n", targetPeerID)
+	return true
+}
+
+func (n *MobileNode) emitProxyRelayFallbackObservation(
+	expectedHost host.Host,
+	targetPeerID peer.ID,
+) {
+	if n == nil || expectedHost == nil || targetPeerID == "" {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.h != expectedHost ||
+		n.targetPeer.ID != targetPeerID ||
+		n.activeTargetAttemptID == "" ||
+		n.activeTargetAttemptPeerID != targetPeerID.String() {
+		directPathLogf("proxy relay fallback remains diagnostic because no current target attempt owns it")
+		return
+	}
+	n.emitTransportStateForAttemptLocked(
+		targetPeerID.String(),
+		"connected",
+		"none",
+		"",
+		"proxy_direct_failed_relay_fallback",
+		n.activeTargetAttemptID,
+	)
+}
+
+func (n *MobileNode) proxyRetryTargetSnapshot(expectedHost host.Host, expectedTarget peer.ID) (host.Host, peer.AddrInfo, error) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	if expectedHost == nil || expectedTarget == "" || n.h != expectedHost || n.targetPeer.ID != expectedTarget {
+		return nil, peer.AddrInfo{}, fmt.Errorf("proxy target lifecycle changed")
+	}
+	return n.h, n.targetPeer, nil
+}
+
+func (n *MobileNode) retryProxyResponseHeader(
+	expectedHost host.Host,
+	expectedTarget peer.AddrInfo,
+	proto string,
+	request *http.Request,
+	rid int64,
+	responseHeaderTimeout time.Duration,
+) (network.Stream, *http.Response, error) {
+	if reconnectErr := n.reconnectTargetForProxy(expectedTarget.ID.String()); reconnectErr != nil {
+		return nil, nil, fmt.Errorf("reconnect target: %w", reconnectErr)
+	}
+
+	retryHost, retryTarget, snapshotErr := n.proxyRetryTargetSnapshot(expectedHost, expectedTarget.ID)
+	if snapshotErr != nil {
+		return nil, nil, snapshotErr
+	}
+	n.mu.RLock()
+	nodeCtx := n.ctx
+	n.mu.RUnlock()
+	if nodeCtx == nil {
+		return nil, nil, fmt.Errorf("proxy host lifecycle is unavailable")
+	}
+
+	stream, err := openProxyStreamWithContext(nodeCtx, retryHost, retryTarget, proto, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open retry stream: %w", err)
+	}
+	fail := func(err error) (network.Stream, *http.Response, error) {
+		_ = stream.Close()
+		return nil, nil, err
+	}
+
+	retryRequest := request.Clone(request.Context())
+	retryRequest.Body = http.NoBody
+	retryRequest.ContentLength = 0
+	if err := retryRequest.Write(stream); err != nil {
+		return fail(fmt.Errorf("write retry request: %w", err))
+	}
+	if err := stream.SetReadDeadline(time.Now().Add(responseHeaderTimeout)); err != nil {
+		return fail(fmt.Errorf("set retry response deadline: %w", err))
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(stream), retryRequest)
+	if err != nil {
+		return fail(fmt.Errorf("read retry response: %w", err))
+	}
+	return stream, resp, nil
+}
+
+func openProxyStreamWithContext(
+	nodeCtx context.Context,
+	h host.Host,
+	targetPeer peer.AddrInfo,
+	proto string,
+	contentLength int64,
+) (network.Stream, error) {
+	timeout := 30 * time.Second
+	if contentLength > 10*1024*1024 {
+		timeout = time.Minute
+	}
+	streamCtx, streamCancel := context.WithTimeout(nodeCtx, timeout)
+	defer streamCancel()
+	return h.NewStream(
+		network.WithAllowLimitedConn(streamCtx, proto),
+		targetPeer.ID,
+		protocol.ID(proto),
+	)
+}
+
+func (n *MobileNode) openStreamWithRecovery(h host.Host, targetPeer peer.AddrInfo, proto string, rid int64, contentLength int64) (network.Stream, error) {
+	n.mu.RLock()
+	nodeCtx := n.ctx
+	currentHost := n.h
+	n.mu.RUnlock()
+	if nodeCtx == nil || currentHost != h {
+		return nil, fmt.Errorf("proxy stream host lifecycle changed")
+	}
+
+	openStream := func(currHost host.Host, currTarget peer.AddrInfo) (network.Stream, error) {
+		return openProxyStreamWithContext(nodeCtx, currHost, currTarget, proto, contentLength)
 	}
 
 	stream, err := openStream(h, targetPeer)
@@ -1955,12 +2610,10 @@ func (n *MobileNode) openStreamWithRecovery(h host.Host, targetPeer peer.AddrInf
 		return nil, err
 	}
 
-	n.mu.RLock()
-	newHost := n.h
-	newTarget := n.targetPeer
-	n.mu.RUnlock()
-	if newHost == nil || newTarget.ID == "" {
-		return nil, fmt.Errorf("proxy recovery finished but target is unavailable")
+	newHost, newTarget, snapshotErr := n.proxyRetryTargetSnapshot(h, targetPeer.ID)
+	if snapshotErr != nil {
+		fmt.Printf("[Proxy] rid=%d 代理自愈后 target 生命周期已变化: %v\n", rid, snapshotErr)
+		return nil, snapshotErr
 	}
 
 	stream, retryErr := openStream(newHost, newTarget)
@@ -1979,104 +2632,181 @@ func (n *MobileNode) reconnectTargetForProxy(targetPeerID string) error {
 	if strings.TrimSpace(targetPeerID) == "" {
 		return fmt.Errorf("target peer id is empty")
 	}
-
 	n.mu.RLock()
-	if n.h == nil {
+	hostInstanceID := n.hostInstanceID
+	n.mu.RUnlock()
+	recoveryKey := hostScopedRecoveryKey(hostInstanceID, "proxy", targetPeerID)
+	return n.proxyRecovery.run(recoveryKey, func() error {
+		n.mu.RLock()
+		stillCurrent := hostInstanceID != "" && n.hostInstanceID == hostInstanceID
 		n.mu.RUnlock()
-		return fmt.Errorf("node not started")
-	}
-	if n.targetPeer.ID == "" {
-		n.mu.RUnlock()
-		return fmt.Errorf("target peer not set")
-	}
-	relayAddr := ""
-	if n.relayPeer.ID != "" && len(n.relayPeer.Addrs) > 0 {
-		relayAddr = n.relayPeer.Addrs[0].String() + "/p2p/" + n.relayPeer.ID.String()
-	}
+		if !stillCurrent {
+			return context.Canceled
+		}
+		return n.reconnectTargetForProxyOnce(targetPeerID)
+	})
+}
+
+func (n *MobileNode) reconnectTargetForProxyOnce(targetPeerID string) error {
+	n.mu.RLock()
+	h := n.h
+	target := n.targetPeer
+	relay := n.relayPeer
+	nodeCtx := n.ctx
 	n.mu.RUnlock()
 
-	n.logConnectionSnapshot("[Proxy] 自愈重连前快照")
-	return n.ReconnectToRelay(relayAddr, targetPeerID)
+	if h == nil {
+		return fmt.Errorf("node not started")
+	}
+	if target.ID == "" || target.ID.String() != targetPeerID {
+		return fmt.Errorf("target peer not set")
+	}
+	if relay.ID == "" || len(relay.Addrs) == 0 {
+		return fmt.Errorf("relay peer not set")
+	}
+	if connectedness := h.Network().Connectedness(relay.ID); connectedness != network.Connected && connectedness != network.Limited {
+		return fmt.Errorf("relay is not connected: %s", connectednessToString(connectedness))
+	}
+
+	relayAddrs, err := buildTargetRelayAddrs(relay, target.ID)
+	if err != nil {
+		return fmt.Errorf("build target relay addresses: %w", err)
+	}
+	clearPeerBackoffForHost(h, target.ID)
+	h.Peerstore().AddAddrs(target.ID, relayAddrs, peerstore.TempAddrTTL)
+	recoveryCtx, cancel := context.WithTimeout(nodeCtx, 10*time.Second)
+	defer cancel()
+
+	n.logConnectionSnapshot("[Proxy] 自愈复用现有 relay 前快照")
+	if err := h.Connect(recoveryCtx, peer.AddrInfo{ID: target.ID, Addrs: relayAddrs}); err != nil {
+		return fmt.Errorf("reuse relay to reconnect target: %w", err)
+	}
+	return nil
 }
 
-// releaseRelayReservation 释放中继预留
-func (n *MobileNode) releaseRelayReservation(trace string) {
-	if n.h != nil && n.relayPeer.ID != "" {
+// releaseRelayReservationOnHost closes a detached relay snapshot. Callers
+// must remove it from MobileNode state before invoking this network I/O.
+func releaseRelayReservationOnHost(h host.Host, relay peer.AddrInfo, trace string) {
+	if h != nil && relay.ID != "" {
 		logConnectTrace(trace, "正在释放中继连接...")
-		if err := n.h.Network().ClosePeer(n.relayPeer.ID); err != nil {
+		if err := h.Network().ClosePeer(relay.ID); err != nil {
 			logConnectTrace(trace, "断开中继连接时出错: %v", err)
 		} else {
-			logConnectTrace(trace, "已断开中继连接: %s", n.relayPeer.ID)
+			logConnectTrace(trace, "已断开中继连接: %s", relay.ID)
 		}
 	}
-	n.relayPeer = peer.AddrInfo{}
 }
 
-// DisconnectRelay 断开中继连接并停止自动续订（切换到 LAN 时调用）
-// 不会关闭 libp2p 主机，只释放中继资源
-func (n *MobileNode) DisconnectRelay() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+func (n *MobileNode) captureDisconnectAttemptLocked(targetPeerID string) string {
+	if strings.TrimSpace(targetPeerID) == "" ||
+		n.activeTargetAttemptPeerID != strings.TrimSpace(targetPeerID) {
+		return ""
+	}
+	return n.activeTargetAttemptID
+}
 
+func (n *MobileNode) emitCapturedDisconnectState(targetPeerID string, connectionAttemptID string, trigger string) {
+	if strings.TrimSpace(connectionAttemptID) == "" {
+		directPathLogf("diagnostic-only unowned disconnect target=%s trigger=%s", targetPeerID, trigger)
+		return
+	}
+	n.emitTransportStateAsyncForAttempt(
+		targetPeerID,
+		"disconnected",
+		"none",
+		"",
+		trigger,
+		connectionAttemptID,
+	)
+}
+
+// DisconnectRelay clears the app session's relay binding. AutoRelay owns relay
+// reservations for the whole host lifecycle and is stopped only by Stop.
+func (n *MobileNode) DisconnectRelay() {
+	n.connectMu.Lock()
+	defer n.connectMu.Unlock()
+
+	n.mu.Lock()
 	trace := n.nextConnectTraceLocked()
-	logConnectTrace(trace, "断开中继连接（切换到 LAN 模式）...")
+	logConnectTrace(trace, "清理会话 relay 绑定，保留 host-owned AutoRelay reservation...")
 	targetPeerID := ""
 	if n.targetPeer.ID != "" {
 		targetPeerID = n.targetPeer.ID.String()
 	}
-	n.releaseRelayReservation(trace)
+	connectionAttemptID := n.captureDisconnectAttemptLocked(targetPeerID)
+	n.relayPeer = peer.AddrInfo{}
 	n.clearDirectPathTraceLocked()
-	logConnectTrace(trace, "中继已断开，续订已停止")
-	n.emitTransportStateAsync(targetPeerID, "disconnected", "none", "", "disconnect_relay")
+	n.mu.Unlock()
+
+	// AutoRelay may still own this peer connection and reservation. Closing it
+	// here only creates reconnect churn and cannot stop its renewal loop.
+	logConnectTrace(trace, "会话 relay 绑定已清理；AutoRelay 继续归 host 生命周期所有")
+	n.emitCapturedDisconnectState(targetPeerID, connectionAttemptID, "disconnect_relay")
 }
 
 // Stop stops the node and proxy.
 func (n *MobileNode) Stop() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.lifecycleMu.Lock()
+	defer n.lifecycleMu.Unlock()
 
 	fmt.Println("正在停止节点...")
 
-	// 1. 优雅关闭 HTTP 代理服务器
-	if n.proxySrv != nil {
-		fmt.Println("关闭 HTTP 代理服务器...")
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutdownCancel()
-		if err := n.proxySrv.Shutdown(shutdownCtx); err != nil {
-			fmt.Printf("优雅关闭代理超时，强制关闭: %v\n", err)
-			n.proxySrv.Close()
-		}
-		n.proxySrv = nil
+	// Detach the lifecycle snapshot before waiting for an in-flight connection.
+	// New commands now reject the missing host, while the old transaction is
+	// cancelled through its independent attempt context below.
+	n.mu.Lock()
+	h := n.h
+	target := n.targetPeer
+	relay := n.relayPeer
+	cancel := n.cancel
+	n.h = nil
+	n.targetPeer = peer.AddrInfo{}
+	n.relayPeer = peer.AddrInfo{}
+	n.clearDirectPathTraceLocked()
+	n.hostInstanceID = ""
+	n.hostLifecycleToken = nil
+	n.activeTargetAttemptID = ""
+	n.activeTargetAttemptPeerID = ""
+	n.mu.Unlock()
+
+	// Cancel before waiting for connectMu; otherwise a blocked libp2p dial can
+	// delay process shutdown until its network timeout expires.
+	n.CancelRelayAttempt()
+	if cancel != nil {
+		cancel()
 	}
 
-	// 2. 释放中继预留（在关闭主机之前）
-	n.releaseRelayReservation("stop")
+	// Wait until the cancelled connection transaction has stopped using the
+	// detached host before closing its network resources.
+	n.connectMu.Lock()
+	defer n.connectMu.Unlock()
 
-	// 3. 关闭与目标节点的连接
-	if n.h != nil && n.targetPeer.ID != "" {
-		fmt.Printf("断开与 %s 的连接...\n", n.targetPeer.ID)
-		if err := n.h.Network().ClosePeer(n.targetPeer.ID); err != nil {
+	// 1. The proxy has an independent lifecycle lock and never waits under n.mu.
+	if err := n.StopProxy(); err != nil {
+		fmt.Printf("关闭 HTTP 代理时出错: %v\n", err)
+	}
+
+	// 2. Release relay and target resources using the detached host snapshot.
+	if h != nil && relay.ID != "" {
+		logConnectTrace("stop", "正在释放中继连接...")
+		if err := h.Network().ClosePeer(relay.ID); err != nil {
+			logConnectTrace("stop", "断开中继连接时出错: %v", err)
+		}
+	}
+	if h != nil && target.ID != "" {
+		fmt.Printf("断开与 %s 的连接...\n", target.ID)
+		if err := h.Network().ClosePeer(target.ID); err != nil {
 			fmt.Printf("断开目标节点连接时出错: %v\n", err)
 		}
 	}
 
-	// 4. 关闭 libp2p 主机
-	if n.h != nil {
+	// 3. Close the detached host outside n.mu.
+	if h != nil {
 		fmt.Println("关闭 libp2p 主机...")
-		if err := n.h.Close(); err != nil {
+		if err := h.Close(); err != nil {
 			fmt.Printf("关闭主机时出错: %v\n", err)
 		}
-		n.h = nil
 	}
-
-	// 5. 取消 context
-	if n.cancel != nil {
-		n.cancel()
-	}
-
-	// 6. 重置所有状态
-	n.clearDirectPathTraceLocked()
-	n.targetPeer = peer.AddrInfo{}
 
 	fmt.Println("节点已完全停止")
 }
@@ -2090,40 +2820,61 @@ func (n *MobileNode) DisconnectTarget() (err error) {
 		}
 	}()
 
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.connectMu.Lock()
+	defer n.connectMu.Unlock()
 
+	n.mu.Lock()
 	if n.h == nil {
+		n.mu.Unlock()
 		return nil
 	}
 	if n.targetPeer.ID == "" {
+		n.mu.Unlock()
 		return nil
 	}
 
 	trace := n.nextConnectTraceLocked()
+	h := n.h
 	targetPeerID := n.targetPeer.ID
 	targetPeerIDStr := targetPeerID.String()
+	connectionAttemptID := n.captureDisconnectAttemptLocked(targetPeerIDStr)
+	n.mu.Unlock()
 	logConnectTrace(trace, "DisconnectTarget: 断开 target=%s", targetPeerID)
 
-	n.forceDisconnectPeer(targetPeerID, trace)
-	n.waitForPeerDisconnected(targetPeerID, trace, peerDisconnectTimeout)
-	n.clearPeerBackoff(targetPeerID)
-	n.clearDirectPathTraceForPeerLocked(targetPeerID)
-	n.targetPeer = peer.AddrInfo{}
+	forceDisconnectPeerOnHost(h, targetPeerID, trace)
+	waitForPeerDisconnectedOnHost(h, targetPeerID, trace, peerDisconnectTimeout)
+	clearPeerBackoffForHost(h, targetPeerID)
+
+	n.mu.Lock()
+	if n.h == h && n.targetPeer.ID == targetPeerID {
+		n.clearDirectPathTraceForPeerLocked(targetPeerID)
+		n.targetPeer = peer.AddrInfo{}
+	}
+	n.mu.Unlock()
 
 	logConnectTrace(trace, "DisconnectTarget: 完成 target=%s", targetPeerID)
-	n.emitTransportStateAsync(targetPeerIDStr, "disconnected", "none", "", "disconnect_target")
+	n.emitCapturedDisconnectState(targetPeerIDStr, connectionAttemptID, "disconnect_target")
 	return nil
 }
 
 // forceDisconnectPeer 彻底断开与指定节点的所有连接
 // 比 ClosePeer 更可靠：先清地址阻止自动重连，再逐条关闭连接，最后验证
 func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
-	if n == nil || n.h == nil {
+	if n == nil {
+		return
+	}
+	n.mu.RLock()
+	h := n.h
+	n.mu.RUnlock()
+	forceDisconnectPeerOnHost(h, peerID, trace)
+}
+
+func forceDisconnectPeerOnHost(h host.Host, peerID peer.ID, trace string) {
+	if h == nil {
 		logConnectTrace(trace, "forceDisconnectPeer: host unavailable, skip peer=%s", peerID)
 		return
 	}
-	netw := n.h.Network()
+	netw := h.Network()
 	if netw == nil {
 		logConnectTrace(trace, "forceDisconnectPeer: network unavailable, skip peer=%s", peerID)
 		return
@@ -2155,49 +2906,99 @@ func (n *MobileNode) forceDisconnectPeer(peerID peer.ID, trace string) {
 	// time.Sleep(peerDisconnectTimeout)
 }
 
-func (n *MobileNode) scheduleRelayPathConvergence(targetPeerID peer.ID, reason string) {
+func shouldCloseTargetConnForNetworkTransition(remoteAddr multiaddr.Multiaddr) bool {
+	return classifyConnRemote(remoteAddr) != "relay"
+}
+
+// closeStaleDirectTargetConnsOnHost invalidates connections bound to the old
+// radio while preserving an already usable circuit path to the same target.
+// The caller can then replace peerstore candidates and confirm the target over
+// relay without creating an application-induced all-path outage.
+func closeStaleDirectTargetConnsOnHost(h host.Host, targetPeerID peer.ID, trace string) (closedDirect int, preservedRelay int) {
+	if h == nil || h.Network() == nil || targetPeerID == "" {
+		return 0, 0
+	}
+
+	conns := h.Network().ConnsToPeer(targetPeerID)
+	for _, conn := range conns {
+		if conn == nil {
+			continue
+		}
+		if !shouldCloseTargetConnForNetworkTransition(conn.RemoteMultiaddr()) {
+			preservedRelay++
+			continue
+		}
+		_ = conn.Close()
+		closedDirect++
+	}
+	logConnectTrace(
+		trace,
+		"网络代际切换：target connection 选择性清理 target=%s closedDirect=%d preservedRelay=%d before=%s after=%s",
+		targetPeerID,
+		closedDirect,
+		preservedRelay,
+		formatConnRemotes(conns),
+		formatConnRemotes(h.Network().ConnsToPeer(targetPeerID)),
+	)
+	return closedDirect, preservedRelay
+}
+
+func (n *MobileNode) scheduleDirectUpgradeObservation(
+	targetPeerID peer.ID,
+	reason string,
+	binding directUpgradeAttemptBinding,
+) {
 	if n == nil || targetPeerID == "" {
 		return
 	}
+	n.mu.RLock()
+	hostCtx := n.ctx
+	n.mu.RUnlock()
 
 	go func() {
-		if n.ctx != nil {
+		if hostCtx != nil {
 			select {
-			case <-time.After(holePunchRelayDrainDelay):
-			case <-n.ctx.Done():
+			case <-time.After(directUpgradeObservationDelay):
+			case <-hostCtx.Done():
 				return
 			}
 		} else {
-			time.Sleep(holePunchRelayDrainDelay)
+			time.Sleep(directUpgradeObservationDelay)
 		}
-		n.convergeTargetToDirectPath(targetPeerID, reason)
+		n.observeDirectUpgrade(targetPeerID, reason, binding)
 	}()
 }
 
-func (n *MobileNode) convergeTargetToDirectPath(targetPeerID peer.ID, reason string) {
-	if n == nil || n.h == nil || targetPeerID == "" {
+func (n *MobileNode) observeDirectUpgrade(
+	targetPeerID peer.ID,
+	reason string,
+	binding directUpgradeAttemptBinding,
+) {
+	if n == nil || targetPeerID == "" {
 		return
 	}
 
 	n.mu.Lock()
 	trace := n.nextConnectTraceLocked()
+	h := n.h
 	currentTarget := n.targetPeer.ID
+	bindingCurrent := n.isDirectUpgradeBindingCurrentLocked(binding)
 	n.mu.Unlock()
 
-	if currentTarget == "" || currentTarget != targetPeerID {
-		logConnectTrace(trace, "relay 收敛跳过: target 已变化 current=%s scheduled=%s reason=%s", currentTarget, targetPeerID, reason)
+	if h == nil || currentTarget == "" || currentTarget != targetPeerID || !bindingCurrent {
+		logConnectTrace(trace, "直连升级观察跳过: target 或 attempt 已变化 current=%s scheduled=%s attempt=%s reason=%s", currentTarget, targetPeerID, binding.connectionAttemptID, reason)
 		return
 	}
 
-	netw := n.h.Network()
+	netw := h.Network()
 	if netw == nil {
-		logConnectTrace(trace, "relay 收敛跳过: network unavailable target=%s reason=%s", targetPeerID, reason)
+		logConnectTrace(trace, "直连升级观察跳过: network unavailable target=%s reason=%s", targetPeerID, reason)
 		return
 	}
 
 	conns := netw.ConnsToPeer(targetPeerID)
 	if len(conns) == 0 {
-		logConnectTrace(trace, "relay 收敛跳过: 当前无 target 连接 target=%s reason=%s", targetPeerID, reason)
+		logConnectTrace(trace, "直连升级观察跳过: 当前无 target 连接 target=%s reason=%s", targetPeerID, reason)
 		return
 	}
 
@@ -2215,51 +3016,26 @@ func (n *MobileNode) convergeTargetToDirectPath(targetPeerID peer.ID, reason str
 	}
 
 	if len(directConns) == 0 {
-		logConnectTrace(trace, "relay 收敛跳过: 尚无直连承载 target=%s reason=%s conns=%s", targetPeerID, reason, formatConnRemotes(conns))
+		logConnectTrace(trace, "直连升级观察: 尚无直连承载 target=%s reason=%s conns=%s", targetPeerID, reason, formatConnRemotes(conns))
 		return
 	}
 	if len(relayConns) == 0 {
-		logConnectTrace(trace, "relay 收敛跳过: 已无 relay 承载 target=%s reason=%s conns=%s", targetPeerID, reason, formatConnRemotes(conns))
+		logConnectTrace(trace, "直连升级观察: 已无 relay 承载 target=%s reason=%s conns=%s", targetPeerID, reason, formatConnRemotes(conns))
 		return
 	}
 
-	logConnectTrace(trace, "relay 收敛开始: target=%s reason=%s relayConns=%s directConns=%s",
-		targetPeerID,
-		reason,
-		formatConnRemotes(relayConns),
-		formatConnRemotes(directConns),
-	)
-	for _, conn := range relayConns {
-		_ = conn.Close()
+	if decideDirectUpgradeRelayRetention(len(directConns), len(relayConns)) == retainRelayForServiceFallback {
+		logConnectTrace(trace, "直连升级观察: 保留 relay 作为服务验证前的回退承载 target=%s reason=%s relayConns=%s directConns=%s",
+			targetPeerID,
+			reason,
+			formatConnRemotes(relayConns),
+			formatConnRemotes(directConns),
+		)
 	}
-
-	time.Sleep(200 * time.Millisecond)
-
-	afterConns := netw.ConnsToPeer(targetPeerID)
-	afterRelayConns := make([]network.Conn, 0, len(afterConns))
-	afterDirectConns := make([]network.Conn, 0, len(afterConns))
-	for _, conn := range afterConns {
-		if conn == nil || conn.RemoteMultiaddr() == nil {
-			continue
-		}
-		if strings.Contains(conn.RemoteMultiaddr().String(), "p2p-circuit") {
-			afterRelayConns = append(afterRelayConns, conn)
-			continue
-		}
-		afterDirectConns = append(afterDirectConns, conn)
-	}
-
-	logConnectTrace(trace, "relay 收敛完成: target=%s reason=%s remainingRelay=%d remainingDirect=%d conns=%s",
-		targetPeerID,
-		reason,
-		len(afterRelayConns),
-		len(afterDirectConns),
-		formatConnRemotes(afterConns),
-	)
 }
 
-func (n *MobileNode) connectTargetWithAddrsLocked(trace string, stage string, targetPeerID peer.ID, addrs []multiaddr.Multiaddr, ttl time.Duration, timeout time.Duration) error {
-	if n == nil || n.h == nil {
+func connectTargetWithAddrs(attemptCtx context.Context, h host.Host, trace string, stage string, targetPeerID peer.ID, addrs []multiaddr.Multiaddr, timeout time.Duration) error {
+	if h == nil {
 		return fmt.Errorf("节点未启动")
 	}
 	if targetPeerID == "" {
@@ -2269,26 +3045,105 @@ func (n *MobileNode) connectTargetWithAddrsLocked(trace string, stage string, ta
 		return fmt.Errorf("无可用地址")
 	}
 
-	targetPeerAddrInfo := peer.AddrInfo{ID: targetPeerID, Addrs: multiaddr.Unique(addrs)}
-	n.h.Peerstore().AddAddrs(targetPeerID, targetPeerAddrInfo.Addrs, ttl)
-	logConnectTrace(trace, "%s peerstore 地址: %s", stage, formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
+	// Address ownership was committed by the attempt-linearized caller. Passing
+	// them again would let BasicHost.Connect reinsert stale candidates before it
+	// observes a cancelled context.
+	targetPeerAddrInfo := peer.AddrInfo{ID: targetPeerID}
+	logConnectTrace(trace, "%s peerstore 地址: %s", stage, formatMultiaddrs(h.Peerstore().Addrs(targetPeerID)))
 
-	connectCtx, connectCancel := context.WithTimeout(n.ctx, timeout)
+	connectCtx, connectCancel := context.WithTimeout(attemptCtx, timeout)
 	defer connectCancel()
 
-	if err := n.h.Connect(connectCtx, targetPeerAddrInfo); err != nil {
+	if err := h.Connect(connectCtx, targetPeerAddrInfo); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-func (n *MobileNode) connectTargetViaRelayLocked(trace string, relayInfo peer.AddrInfo, targetPeerID peer.ID, force bool) error {
-	if n == nil || n.h == nil {
+// resetTargetPeerstoreToRelayRoute starts a new network generation with only
+// the currently configured circuit route. Direct addresses are learned again
+// by Identify/DCUtR; carrying them across a radio switch revives stale NAT and
+// LAN endpoints.
+func resetTargetPeerstoreToRelayRoute(store peerstore.Peerstore, targetPeerID peer.ID, relayAddrs []multiaddr.Multiaddr) {
+	if store == nil || targetPeerID == "" {
+		return
+	}
+	store.ClearAddrs(targetPeerID)
+	store.AddAddrs(targetPeerID, multiaddr.Unique(relayAddrs), peerstore.TempAddrTTL)
+}
+
+func (n *MobileNode) isTargetAttemptCurrentLocked(h host.Host, targetPeerID peer.ID, connectionAttemptID string) bool {
+	if n.h != h {
+		return false
+	}
+	if strings.TrimSpace(connectionAttemptID) == "" {
+		return true
+	}
+	return n.activeTargetAttemptID == connectionAttemptID &&
+		n.activeTargetAttemptPeerID == targetPeerID.String()
+}
+
+func (n *MobileNode) ensureTargetAttemptCurrent(h host.Host, targetPeerID peer.ID, connectionAttemptID string) error {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if !n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (n *MobileNode) ensureTargetDialAttemptCurrent(
+	attemptCtx context.Context,
+	internalAttemptID uint64,
+	h host.Host,
+	targetPeerID peer.ID,
+	connectionAttemptID string,
+) error {
+	if err := attemptCtx.Err(); err != nil {
+		return err
+	}
+	if err := n.runRelaySideEffectForAttempt(attemptCtx, internalAttemptID, func() {}); err != nil {
+		return err
+	}
+	return n.ensureTargetAttemptCurrent(h, targetPeerID, connectionAttemptID)
+}
+
+func (n *MobileNode) commitTargetPeerForAttempt(h host.Host, targetPeerID peer.ID, relayAddrs []multiaddr.Multiaddr, connectionAttemptID string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) {
+		return context.Canceled
+	}
+	n.targetPeer = peer.AddrInfo{ID: targetPeerID, Addrs: relayAddrs}
+	return nil
+}
+
+func (n *MobileNode) commitRelayPeerForAttempt(h host.Host, targetPeerID peer.ID, relayInfo peer.AddrInfo, connectionAttemptID string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) {
+		return context.Canceled
+	}
+	n.relayPeer = relayInfo
+	return nil
+}
+
+func (n *MobileNode) connectTargetViaRelay(attemptCtx context.Context, h host.Host, trace string, relayInfo peer.AddrInfo, targetPeerID peer.ID, force bool, connectionAttemptID string, internalAttemptID uint64) error {
+	if n == nil || h == nil {
 		return fmt.Errorf("节点未启动")
 	}
 	if targetPeerID == "" {
 		return fmt.Errorf("目标节点为空")
+	}
+	if err := attemptCtx.Err(); err != nil {
+		return err
+	}
+	if err := n.ensureTargetAttemptCurrent(h, targetPeerID, connectionAttemptID); err != nil {
+		return err
+	}
+	if err := n.runRelaySideEffectForAttempt(attemptCtx, internalAttemptID, func() {}); err != nil {
+		return err
 	}
 
 	relayAddrs, err := buildTargetRelayAddrs(relayInfo, targetPeerID)
@@ -2297,57 +3152,129 @@ func (n *MobileNode) connectTargetViaRelayLocked(trace string, relayInfo peer.Ad
 		return err
 	}
 
-	oldPeerstoreAddrs := n.h.Peerstore().Addrs(targetPeerID)
 	logConnectTrace(trace, "目标: %s, source=relay 候选地址: %d", targetPeerID, len(relayAddrs))
-	logConnectTrace(trace, "目标旧 peerstore 地址: %s", formatMultiaddrs(oldPeerstoreAddrs))
+	logConnectTrace(trace, "目标当前 peerstore 地址: %s", formatMultiaddrs(h.Peerstore().Addrs(targetPeerID)))
 
-	if n.targetPeer.ID != "" {
-		if n.targetPeer.ID != targetPeerID {
-			n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
-		}
-		if !force {
-			n.forceDisconnectPeer(n.targetPeer.ID, trace)
-			n.waitForPeerDisconnected(n.targetPeer.ID, trace, peerDisconnectTimeout)
-		}
+	n.mu.RLock()
+	existingTarget := n.targetPeer.ID
+	currentHost := n.h
+	n.mu.RUnlock()
+	if currentHost != h {
+		return fmt.Errorf("host lifecycle changed before target connection")
 	}
-	n.clearDirectPathTraceForPeerLocked(targetPeerID)
-	n.clearPeerBackoff(targetPeerID)
 
-	n.targetPeer = peer.AddrInfo{ID: targetPeerID, Addrs: relayAddrs}
+	// A non-forced reconnect to the same NAS must be make-before-break. Dart
+	// hot restart reattaches the native host and starts a fresh transaction, but
+	// that must not tear down a still-usable direct path just to create relay
+	// candidates. A real target change is the only non-forced replacement case.
+	if shouldReplaceTargetForRelay(existingTarget, targetPeerID) {
+		if err := n.runRelaySideEffectForAttempt(attemptCtx, internalAttemptID, func() {
+			forceDisconnectPeerOnHost(h, existingTarget, trace)
+		}); err != nil {
+			return err
+		}
+		if err := n.waitForPeerDisconnectedForAttempt(attemptCtx, internalAttemptID, h, existingTarget, trace, peerDisconnectTimeout); err != nil {
+			return err
+		}
+		n.mu.Lock()
+		if n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) && n.targetPeer.ID == existingTarget {
+			n.clearDirectPathTraceForPeerLocked(existingTarget)
+		}
+		n.mu.Unlock()
+	}
+	if err := n.runRelaySideEffectForAttempt(attemptCtx, internalAttemptID, func() {
+		clearPeerBackoffForHost(h, targetPeerID)
+		if force {
+			resetTargetPeerstoreToRelayRoute(h.Peerstore(), targetPeerID, relayAddrs)
+		} else {
+			h.Peerstore().AddAddrs(targetPeerID, multiaddr.Unique(relayAddrs), peerstore.TempAddrTTL)
+		}
+	}); err != nil {
+		return err
+	}
+	if force {
+		logConnectTrace(trace, "网络代际切换：已清理 target 旧地址，仅保留当前 relay route=%s", formatMultiaddrs(relayAddrs))
+	}
 
-	if err := n.connectTargetWithAddrsLocked(trace, "目标写入后", targetPeerID, relayAddrs, peerstore.PermanentAddrTTL, 10*time.Second); err != nil {
-		errStr := err.Error()
-		logConnectTrace(trace, "目标预热失败后的 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
-		logConnectTrace(trace, "目标预热失败 class=%s err=%v snapshot=%s", classifyStreamError(err), err, n.connectionDebugSummaryLocked())
+	if err := n.commitTargetPeerForAttempt(h, targetPeerID, relayAddrs, connectionAttemptID); err != nil {
+		return err
+	}
+
+	targetDialErr := connectTargetWithAddrs(attemptCtx, h, trace, "目标写入后", targetPeerID, relayAddrs, 10*time.Second)
+	if err := n.ensureTargetDialAttemptCurrent(attemptCtx, internalAttemptID, h, targetPeerID, connectionAttemptID); err != nil {
+		return err
+	}
+	if targetDialErr != nil {
+		errStr := targetDialErr.Error()
+		logConnectTrace(trace, "目标预热失败后的 peerstore 地址: %s", formatMultiaddrs(h.Peerstore().Addrs(targetPeerID)))
+		n.mu.RLock()
+		summary := n.connectionDebugSummaryLocked()
+		n.mu.RUnlock()
+		logConnectTrace(trace, "目标预热失败 class=%s err=%v snapshot=%s", classifyStreamError(targetDialErr), targetDialErr, summary)
 
 		if strings.Contains(errStr, "NO_RESERVATION") {
 			logConnectTrace(trace, "NAS 端无预留 (NO_RESERVATION)，不启动后台重获")
-			return fmt.Errorf("NAS 节点未在中继注册 (NO_RESERVATION): %v", err)
+			return fmt.Errorf("NAS 节点未在中继注册 (NO_RESERVATION): %v", targetDialErr)
 		}
 
 		if strings.Contains(errStr, "rate limit") {
 			logConnectTrace(trace, "中继限流 (rate limit)，不启动后台重获")
-			return fmt.Errorf("中继服务器限流 (rate limit): %v", err)
+			return fmt.Errorf("中继服务器限流 (rate limit): %v", targetDialErr)
 		}
 
-		return fmt.Errorf("目标节点不可达: %v", err)
+		return fmt.Errorf("目标节点不可达: %v", targetDialErr)
 	}
 
-	logConnectTrace(trace, "目标预热成功后的 peerstore 地址: %s", formatMultiaddrs(n.h.Peerstore().Addrs(targetPeerID)))
-	logConnectTrace(trace, "目标预热成功")
-	directCandidates := buildDirectDialCandidateAddrs(oldPeerstoreAddrs, n.h.Peerstore().Addrs(targetPeerID))
-	if len(directCandidates) == 0 {
-		logConnectTrace(trace, "目标直连候选为空（当前仅有 relay 地址）")
-	} else {
-		logConnectTrace(trace, "目标直连候选: %s", formatMultiaddrs(directCandidates))
-		if err := n.connectTargetWithAddrsLocked(trace, "目标主动直连尝试", targetPeerID, directCandidates, peerstore.PermanentAddrTTL, 5*time.Second); err != nil {
-			logConnectTrace(trace, "目标主动直连失败 class=%s err=%v", classifyStreamError(err), err)
-		} else {
-			logConnectTrace(trace, "目标主动直连成功，等待连接收敛")
-		}
+	logConnectTrace(trace, "目标预热成功后的 peerstore 地址: %s", formatMultiaddrs(h.Peerstore().Addrs(targetPeerID)))
+	logConnectTrace(trace, "目标预热成功；直连升级交由 libp2p Identify/DCUtR，不回灌旧 peerstore 候选")
+	n.mu.RLock()
+	if n.h == h {
+		n.logLocalAddrDiagnosticsLocked(trace, "target_prewarm_success")
 	}
-	n.logLocalAddrDiagnosticsLocked(trace, "target_prewarm_success")
+	n.mu.RUnlock()
 	return nil
+}
+
+func shouldReplaceTargetForRelay(existingTarget peer.ID, requestedTarget peer.ID) bool {
+	return existingTarget != "" && existingTarget != requestedTarget
+}
+
+// shouldReconnectRelayForForcedTransaction only evaluates libp2p's coarse
+// connectedness. A forced network transaction must additionally verify that
+// the socket is bound to the current local address.
+func shouldReconnectRelayForForcedTransaction(connectedness network.Connectedness) bool {
+	return connectedness != network.Connected && connectedness != network.Limited
+}
+
+func shouldReconnectRelayForForcedTransactionOnNetwork(
+	connectedness network.Connectedness,
+	currentLocalIP string,
+	relayConnLocalAddrs []multiaddr.Multiaddr,
+) bool {
+	if shouldReconnectRelayForForcedTransaction(connectedness) {
+		return true
+	}
+	currentLocalIP = parseIPv4String(currentLocalIP)
+	if currentLocalIP == "" {
+		return true
+	}
+	for _, addr := range relayConnLocalAddrs {
+		ip, err := manet.ToIP(addr)
+		if err == nil && ip != nil && ip.String() == currentLocalIP {
+			return false
+		}
+	}
+	return true
+}
+
+func connLocalMultiaddrs(conns []network.Conn) []multiaddr.Multiaddr {
+	result := make([]multiaddr.Multiaddr, 0, len(conns))
+	for _, conn := range conns {
+		if conn != nil && conn.LocalMultiaddr() != nil {
+			result = append(result, conn.LocalMultiaddr())
+		}
+	}
+	return multiaddr.Unique(result)
 }
 
 // parseRelayAddrInfo 解析中继地址字符串为 AddrInfo
@@ -2368,37 +3295,80 @@ func parseRelayAddrInfo(relayAddr string) (peer.AddrInfo, error) {
 // 参数说明：
 // - relayAddr: 中继地址（为空则使用默认中继）
 // - nasPeerID: 目标 NAS 的 PeerID（为空则仅连接中继）
-// - force: 是否强制重建连接（网络切换时必须 true）
+// - force: 是否开始新的网络代际事务（网络切换时必须 true）
 //
 // 阶梯式验证：每一步成功才进下一步
-// ① ClosePeer(中继) → Connect(中继)  → 中继连通了吗？
-// ② Reserve(中继)                     → 中继通道可用吗？
-// ③ Connect(NAS)                      → NAS 通过中继可达吗？
+// ① 保留健康 relay，必要时 Connect(中继) → 中继连通了吗？
+// ② Connect(NAS)                      → NAS 通过中继可达吗？
 func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (ok bool, err error) {
+	attemptCtx, attemptID := n.beginRelayAttempt()
+	defer n.finishRelayAttempt(attemptID)
+	return n.doConnectWithAttempt(relayAddr, nasPeerID, force, attemptCtx, "", attemptID)
+}
+
+func (n *MobileNode) doConnectWithAttempt(relayAddr string, nasPeerID string, force bool, attemptCtx context.Context, connectionAttemptID string, internalAttemptID uint64) (ok bool, err error) {
+	n.connectMu.Lock()
+	if err := attemptCtx.Err(); err != nil {
+		n.connectMu.Unlock()
+		return false, err
+	}
+
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	trace := n.nextConnectTraceLocked()
+	h := n.h
+	hostInstanceID := n.hostInstanceID
 	initialStatus := "connecting"
 	if force {
 		initialStatus = "reconnecting"
 	}
-	n.emitTransportStateAsync(nasPeerID, initialStatus, "none", "", "connect_start")
+	n.emitTransportStateForAttemptLocked(nasPeerID, initialStatus, "none", "", "connect_start", connectionAttemptID)
+	n.mu.Unlock()
+
 	defer func() {
-		if err != nil {
-			issue, detail := classifyTransportIssue(err)
-			n.emitTransportStateAsync(nasPeerID, "disconnected", issue, detail, "connect_failed")
-			return
+		var handoff *queuedPathEvent
+		n.mu.Lock()
+		if n.h == h {
+			if err == nil && ok && connectionAttemptID != "" {
+				targetPeerID, decodeErr := peer.Decode(nasPeerID)
+				if decodeErr != nil || !n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) {
+					ok = false
+					err = context.Canceled
+				}
+			}
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					if connectionAttemptID == "" || n.claimRelayAttemptCancellationTerminal(internalAttemptID) {
+						handoff = n.emitTransportStateForAttemptLocked(nasPeerID, "cancelled", "none", "", "connect_cancelled", connectionAttemptID)
+						n.clearActiveTargetAttemptIfCurrentLocked(connectionAttemptID)
+					}
+				} else {
+					issue, detail := classifyTransportIssue(err)
+					handoff = n.emitTransportStateForAttemptLocked(nasPeerID, "disconnected", issue, detail, "connect_failed", connectionAttemptID)
+					n.clearActiveTargetAttemptIfCurrentLocked(connectionAttemptID)
+				}
+			} else if ok {
+				n.emitTransportStateForAttemptLocked(nasPeerID, "connected", "none", "", "connect_complete", connectionAttemptID)
+			}
+		} else {
+			// A host lifecycle replacement owns its own state boundary. Do not let
+			// this old transaction publish an event for the new host.
 		}
-		if ok {
-			n.emitTransportStateAsync(nasPeerID, "connected", "none", "", "connect_complete")
+		n.mu.Unlock()
+
+		// Reliable terminal delivery may wait for queue capacity. The completed
+		// connection transaction must not retain the destructive side-effect lock
+		// while the bridge catches up.
+		n.connectMu.Unlock()
+		if handoff != nil {
+			n.enqueueTransportState(handoff.handler, handoff.event)
 		}
 	}()
 
-	if n.h == nil {
+	if h == nil {
 		logConnectTrace(trace, "开始失败: 节点未启动")
 		return false, fmt.Errorf("节点未启动，请先调用 StartHost")
 	}
-	netw := n.h.Network()
+	netw := h.Network()
 	if netw == nil {
 		logConnectTrace(trace, "开始失败: libp2p network unavailable")
 		return false, fmt.Errorf("libp2p network unavailable")
@@ -2410,48 +3380,120 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		logConnectTrace(trace, "解析中继地址失败: %v", err)
 		return false, err
 	}
-	logConnectTrace(trace, "开始: force=%v relay=%s nasPeerID=%s snapshot=%s", force, relayInfo.ID, nasPeerID, n.connectionDebugSummaryLocked())
-	n.logLocalAddrDiagnosticsLocked(trace, "do_connect_start")
+	n.mu.RLock()
+	summary := n.connectionDebugSummaryLocked()
+	if n.h == h {
+		n.logLocalAddrDiagnosticsLocked(trace, "do_connect_start")
+	}
+	n.mu.RUnlock()
+	logConnectTrace(trace, "开始: force=%v relay=%s nasPeerID=%s snapshot=%s", force, relayInfo.ID, nasPeerID, summary)
 
 	// ======== 阶段 1：建立中继连接 ========
 	logConnectTrace(trace, "阶段1 建立中继连接")
 
 	if force {
-		// 硬网络切换后，旧 target / relay 连接、旧 NAT 映射、旧 observed addr
-		// 都不再可信。先把 target 和 relay 一起断干净，再开始重建。
+		// 新网络代际必须丢弃旧 target/NAT 候选。只有仍绑定当前本地
+		// 地址的 relay 才可复用；libp2p Connected 并不代表旧 radio
+		// 上的 socket 在新网络中仍能承载 stream。
+		currentLocalIP := getCurrentLANIPFromInterfaces()
 		relayState := netw.Connectedness(relayInfo.ID)
-		logConnectTrace(trace, "强制模式：先清 target/relay 再重建 (relayConnectedness=%s)",
-			connectednessToString(relayState))
+		relayLocalAddrs := connLocalMultiaddrs(netw.ConnsToPeer(relayInfo.ID))
+		reconnectRelay := shouldReconnectRelayForForcedTransactionOnNetwork(
+			relayState,
+			currentLocalIP,
+			relayLocalAddrs,
+		)
+		logConnectTrace(
+			trace,
+			"强制模式：清理旧 target 候选并评估 relay relayConnectedness=%s currentLocalIP=%s relayLocalAddrs=%s reconnect=%t",
+			connectednessToString(relayState),
+			currentLocalIP,
+			formatMultiaddrs(relayLocalAddrs),
+			reconnectRelay,
+		)
 
-		if n.targetPeer.ID != "" {
-			logConnectTrace(trace, "强制模式：清理旧 target=%s", n.targetPeer.ID)
-			n.forceDisconnectPeer(n.targetPeer.ID, trace)
-			n.waitForPeerDisconnected(n.targetPeer.ID, trace, peerDisconnectTimeout)
-			n.clearPeerBackoff(n.targetPeer.ID)
-			n.clearDirectPathTraceForPeerLocked(n.targetPeer.ID)
+		n.mu.RLock()
+		previousTarget := n.targetPeer.ID
+		n.mu.RUnlock()
+		if previousTarget != "" {
+			logConnectTrace(trace, "强制模式：清理旧 target 直连并保留可用 circuit path target=%s", previousTarget)
+			closedDirect := 0
+			if err := n.runRelaySideEffectForAttempt(attemptCtx, internalAttemptID, func() {
+				closedDirect, _ = closeStaleDirectTargetConnsOnHost(h, previousTarget, trace)
+				clearPeerBackoffForHost(h, previousTarget)
+			}); err != nil {
+				return false, err
+			}
+			if closedDirect > 0 {
+				n.mu.Lock()
+				if n.isTargetAttemptCurrentLocked(h, previousTarget, connectionAttemptID) && n.targetPeer.ID == previousTarget {
+					n.clearDirectPathTraceForPeerLocked(previousTarget)
+				}
+				n.mu.Unlock()
+			}
 		}
 
-		logConnectTrace(trace, "强制模式：清理旧 relay=%s", relayInfo.ID)
-		n.forceDisconnectPeer(relayInfo.ID, trace)
-		n.waitForPeerDisconnected(relayInfo.ID, trace, peerDisconnectTimeout)
-		n.clearPeerBackoff(relayInfo.ID)
-
-		// time.Sleep(relayReconnectCooldown)
-
-		logConnectTrace(trace, "重新连接中继...")
-		if err := n.h.Connect(n.ctx, relayInfo); err != nil {
-			logConnectTrace(trace, "连接中继失败: %v", err)
-			return false, fmt.Errorf("连接中继失败: %v", err)
+		if reconnectRelay {
+			logConnectTrace(trace, "强制模式：relay 不属于当前网络或不可用，清理并重连 relay=%s", relayInfo.ID)
+			if n.relayReconnectGate == nil {
+				n.relayReconnectGate = newRelayReconnectGate(relayReconnectCooldown)
+			}
+			reconnectKey := hostScopedRecoveryKey(hostInstanceID, "relay", relayInfo.ID.String(), currentLocalIP)
+			if err := n.relayReconnectGate.run(attemptCtx, reconnectKey, func(ctx context.Context) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := n.runRelaySideEffectForAttempt(ctx, internalAttemptID, func() {
+					forceDisconnectPeerOnHost(h, relayInfo.ID, trace)
+				}); err != nil {
+					return err
+				}
+				if err := n.waitForPeerDisconnectedForAttempt(ctx, internalAttemptID, h, relayInfo.ID, trace, peerDisconnectTimeout); err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				logConnectTrace(trace, "重新连接中继...")
+				dialAttempt := 0
+				return retryRelayDialWhileRouteIsBecomingReady(
+					ctx,
+					relayRouteReadinessAttempts,
+					relayRouteReadinessDelay,
+					func(dialCtx context.Context) error {
+						dialAttempt++
+						if err := n.runRelaySideEffectForAttempt(dialCtx, internalAttemptID, func() {
+							clearPeerBackoffForHost(h, relayInfo.ID)
+						}); err != nil {
+							return err
+						}
+						dialErr := h.Connect(dialCtx, relayInfo)
+						if isNetworkRouteBecomingReadyError(dialErr) && dialAttempt < relayRouteReadinessAttempts {
+							logConnectTrace(trace, "新网络路由尚未就绪，保留当前事务并重试 relay attempt=%d/%d", dialAttempt, relayRouteReadinessAttempts)
+						}
+						return dialErr
+					},
+				)
+			}); err != nil {
+				logConnectTrace(trace, "连接中继失败: %v", err)
+				return false, fmt.Errorf("连接中继失败: %w", err)
+			}
+			logConnectTrace(trace, "中继连接成功")
+		} else {
+			logConnectTrace(trace, "强制模式：保留健康 relay=%s，继续重建 target route", relayInfo.ID)
 		}
-		logConnectTrace(trace, "中继连接成功")
 	} else {
 		// 非强制模式：先检查中继是否还活着
 		connectedness := netw.Connectedness(relayInfo.ID)
-		if connectedness != network.Connected && connectedness != network.Limited {
+		if shouldReconnectRelayForForcedTransaction(connectedness) {
 			// 中继已断开，需要重连
 			logConnectTrace(trace, "中继已断开 (connectedness=%s)，重新连接...", connectednessToString(connectedness))
-			n.clearPeerBackoff(relayInfo.ID)
-			if err := n.h.Connect(n.ctx, relayInfo); err != nil {
+			if err := n.runRelaySideEffectForAttempt(attemptCtx, internalAttemptID, func() {
+				clearPeerBackoffForHost(h, relayInfo.ID)
+			}); err != nil {
+				return false, err
+			}
+			if err := h.Connect(attemptCtx, relayInfo); err != nil {
 				logConnectTrace(trace, "连接中继失败: %v", err)
 				return false, fmt.Errorf("连接中继失败: %v", err)
 			}
@@ -2460,18 +3502,37 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 			logConnectTrace(trace, "中继状态: %s", connectednessToString(connectedness))
 		}
 	}
+	if err := attemptCtx.Err(); err != nil {
+		return false, err
+	}
 
-	n.relayPeer = relayInfo
-
-	logConnectTrace(trace, "中继就绪 snapshot=%s", n.connectionDebugSummaryLocked())
+	var relayTargetPeerID peer.ID
+	if strings.TrimSpace(nasPeerID) != "" {
+		relayTargetPeerID, err = peer.Decode(nasPeerID)
+		if err != nil {
+			return false, fmt.Errorf("解析NAS节点ID失败: %v", err)
+		}
+	}
+	if err := n.commitRelayPeerForAttempt(h, relayTargetPeerID, relayInfo, connectionAttemptID); err != nil {
+		return false, err
+	}
+	n.mu.Lock()
+	summary = n.connectionDebugSummaryLocked()
 	n.logLocalAddrDiagnosticsLocked(trace, "relay_ready")
+	n.mu.Unlock()
+	logConnectTrace(trace, "中继就绪 snapshot=%s", summary)
 
 	// ======== 阶段 3：连接目标 NAS ========
 	logConnectTrace(trace, "阶段3 连接目标 NAS")
 
 	if strings.TrimSpace(nasPeerID) == "" {
-		n.logLocalAddrDiagnosticsLocked(trace, "do_connect_complete_no_target")
-		logConnectTrace(trace, "完成（无目标）snapshot=%s", n.connectionDebugSummaryLocked())
+		n.mu.RLock()
+		if n.h == h {
+			n.logLocalAddrDiagnosticsLocked(trace, "do_connect_complete_no_target")
+			summary = n.connectionDebugSummaryLocked()
+		}
+		n.mu.RUnlock()
+		logConnectTrace(trace, "完成（无目标）snapshot=%s", summary)
 		return true, nil
 	}
 
@@ -2481,12 +3542,17 @@ func (n *MobileNode) doConnect(relayAddr string, nasPeerID string, force bool) (
 		return false, fmt.Errorf("解析NAS节点ID失败: %v", err)
 	}
 
-	if err := n.connectTargetViaRelayLocked(trace, relayInfo, targetPeerID, force); err != nil {
+	if err := n.connectTargetViaRelay(attemptCtx, h, trace, relayInfo, targetPeerID, force, connectionAttemptID, internalAttemptID); err != nil {
 		return false, err
 	}
 
-	n.logLocalAddrDiagnosticsLocked(trace, "do_connect_complete")
-	logConnectTrace(trace, "完成 snapshot=%s", n.connectionDebugSummaryLocked())
+	n.mu.RLock()
+	if n.h == h {
+		n.logLocalAddrDiagnosticsLocked(trace, "do_connect_complete")
+		summary = n.connectionDebugSummaryLocked()
+	}
+	n.mu.RUnlock()
+	logConnectTrace(trace, "完成 snapshot=%s", summary)
 	return true, nil
 }
 
@@ -2523,14 +3589,14 @@ func (n *MobileNode) SetMessageHandler(handler MessageHandler) {
 
 // registerStreamHandlers 注册所有 StreamHandler
 // 在 StartHost 成功后调用
-func (n *MobileNode) registerStreamHandlers() {
-	if n.h == nil {
+func (n *MobileNode) registerStreamHandlers(h host.Host) {
+	if h == nil {
 		fmt.Println("[StreamHandler] Host 为空，无法注册 StreamHandler")
 		return
 	}
 
 	// 注册 NasMsg 协议处理器
-	n.h.SetStreamHandler(protocol.ID(ProtocolNasMsg), func(s network.Stream) {
+	h.SetStreamHandler(protocol.ID(ProtocolNasMsg), func(s network.Stream) {
 		fmt.Printf("[StreamHandler] 收到入站流，协议: %s, 来自: %s\n", s.Protocol(), s.Conn().RemotePeer())
 		go n.handleNasMsg(s)
 	})
@@ -2538,7 +3604,7 @@ func (n *MobileNode) registerStreamHandlers() {
 	fmt.Printf("[StreamHandler] 已注册协议: %s\n", ProtocolNasMsg)
 
 	// 打印当前所有已注册的协议，便于调试
-	protocols := n.h.Mux().Protocols()
+	protocols := h.Mux().Protocols()
 	fmt.Printf("[StreamHandler] 当前已注册的协议总数: %d\n", len(protocols))
 	for _, p := range protocols {
 		if strings.Contains(string(p), "wxb") {
@@ -2601,6 +3667,7 @@ func init() {
 	log.SetLogLevel("net/identify", "debug")
 	log.SetLogLevel("p2p/protocol/identify", "debug")
 	log.SetLogLevel("identify", "debug")
+	log.SetLogLevel("observedaddrs", "debug")
 }
 
 // findAvailablePort 随机选择一个可用端口
@@ -2662,222 +3729,6 @@ func findAvailablePortDual() int {
 	return findAvailablePort("tcp")
 }
 
-type lanCandidate struct {
-	ifaceName string
-	ip        string
-}
-
-// getCurrentLANIPFromAnet 使用 anet 枚举候选内网 IPv4，并选择当前出网路径对应的那个地址。
-func getCurrentLANIPFromAnet() string {
-	candidates := getLANIPCandidatesFromAnet()
-	if len(candidates) == 0 {
-		fmt.Println("anet 当前内网 IP: []")
-		return ""
-	}
-	if len(candidates) == 1 {
-		fmt.Printf("anet 当前内网 IP: [%s]\n", candidates[0].ip)
-		return candidates[0].ip
-	}
-
-	preferred := detectCurrentOutboundIPv4()
-	if preferred != "" {
-		bestScore := scoreLANCandidate(candidates[0])
-		for _, candidate := range candidates {
-			if candidate.ip == preferred {
-				preferredScore := scoreLANCandidate(candidate)
-				if preferredScore >= bestScore {
-					fmt.Printf("anet 当前内网 IP: [%s] (route-selected from %v)\n", preferred, formatLANCandidates(candidates))
-					return preferred
-				}
-				fmt.Printf("anet route-selected IPv4 [%s] 降级: iface=%s score=%d, 改用更优候选 [%s] score=%d from %v\n",
-					preferred,
-					candidate.ifaceName,
-					preferredScore,
-					candidates[0].ip,
-					bestScore,
-					formatLANCandidates(candidates),
-				)
-				break
-			}
-		}
-	}
-
-	selected := candidates[0].ip
-	fmt.Printf("anet 当前内网 IP: [%s] (fallback from %v)\n", selected, formatLANCandidates(candidates))
-	return selected
-}
-
-// getLANIPCandidatesFromAnet 使用 anet 库获取当前所有候选 IPv4（Android 专用）。
-func getLANIPCandidatesFromAnet() []lanCandidate {
-	var result []lanCandidate
-	interfaces, err := anet.Interfaces()
-	if err != nil {
-		fmt.Printf("anet.Interfaces 失败: %v\n", err)
-		return result
-	}
-
-	for _, iface := range interfaces {
-		// 跳过 loopback 和未启用的接口
-		if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
-			continue
-		}
-		addrs, _ := anet.InterfaceAddrsByInterface(&iface)
-		for _, addr := range addrs {
-			var ip net.IP
-			switch v := addr.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-				continue
-			}
-			if ip4 := ip.To4(); ip4 != nil {
-				result = append(result, lanCandidate{
-					ifaceName: iface.Name,
-					ip:        ip4.String(),
-				})
-			}
-		}
-	}
-	sort.SliceStable(result, func(i, j int) bool {
-		leftScore := scoreLANCandidate(result[i])
-		rightScore := scoreLANCandidate(result[j])
-		if leftScore != rightScore {
-			return leftScore > rightScore
-		}
-		if result[i].ifaceName != result[j].ifaceName {
-			return result[i].ifaceName < result[j].ifaceName
-		}
-		return result[i].ip < result[j].ip
-	})
-	fmt.Printf("anet 候选内网 IP: %v\n", formatLANCandidates(result))
-	return result
-}
-
-func detectCurrentOutboundIPv4() string {
-	targets := []string{
-		fmt.Sprintf("%s:%d", defaultRelayIP, defaultRelayPort),
-		"1.1.1.1:53",
-		"8.8.8.8:53",
-	}
-	for _, target := range targets {
-		conn, err := net.Dial("udp4", target)
-		if err != nil {
-			continue
-		}
-		localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
-		conn.Close()
-		if !ok || localAddr == nil || localAddr.IP == nil {
-			continue
-		}
-		ip := parseIPv4String(localAddr.IP.String())
-		if ip != "" {
-			return ip
-		}
-	}
-	return ""
-}
-
-func formatLANCandidates(candidates []lanCandidate) string {
-	if len(candidates) == 0 {
-		return "[]"
-	}
-	parts := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate.ip == "" {
-			continue
-		}
-		if strings.TrimSpace(candidate.ifaceName) == "" {
-			parts = append(parts, candidate.ip)
-			continue
-		}
-		parts = append(parts, fmt.Sprintf("%s@%s", candidate.ip, candidate.ifaceName))
-	}
-	if len(parts) == 0 {
-		return "[]"
-	}
-	return "[" + strings.Join(parts, ", ") + "]"
-}
-
-func scoreLANCandidate(candidate lanCandidate) int {
-	score := 0
-	ifaceName := strings.ToLower(strings.TrimSpace(candidate.ifaceName))
-
-	switch {
-	case hasAnyPrefix(ifaceName, "wlan", "wifi", "eth", "en"):
-		score += 60
-	case hasAnyPrefix(ifaceName, "rmnet", "ccmni", "pdp", "wwan"):
-		score += 45
-	}
-
-	switch {
-	case hasAnyPrefix(ifaceName, "docker", "veth", "br-", "virbr", "dummy", "ifb", "tun", "tap", "wg"):
-		score -= 90
-	case strings.Contains(ifaceName, "bridge"),
-		strings.Contains(ifaceName, "vpn"),
-		strings.Contains(ifaceName, "tailscale"),
-		strings.Contains(ifaceName, "clat"):
-		score -= 70
-	}
-
-	ip := net.ParseIP(candidate.ip)
-	if ip4 := ip.To4(); ip4 != nil {
-		switch {
-		case ip4[0] == 192 && ip4[1] == 168:
-			score += 25
-		case ip4[0] == 10:
-			score += 20
-		case ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31:
-			score += 5
-		}
-	}
-
-	return score
-}
-
-func hasAnyPrefix(value string, prefixes ...string) bool {
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(value, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func buildDirectDialCandidateAddrs(groups ...[]multiaddr.Multiaddr) []multiaddr.Multiaddr {
-	publicAddrs := make([]multiaddr.Multiaddr, 0)
-	privateAddrs := make([]multiaddr.Multiaddr, 0)
-	otherAddrs := make([]multiaddr.Multiaddr, 0)
-
-	for _, addrs := range groups {
-		for _, addr := range addrs {
-			if addr == nil || strings.Contains(addr.String(), "p2p-circuit") {
-				continue
-			}
-
-			ip, err := manet.ToIP(addr)
-			if err == nil {
-				if ip4 := ip.To4(); ip4 != nil && ip4.IsPrivate() {
-					privateAddrs = append(privateAddrs, addr)
-				} else {
-					publicAddrs = append(publicAddrs, addr)
-				}
-				continue
-			}
-
-			otherAddrs = append(otherAddrs, addr)
-		}
-	}
-
-	result := make([]multiaddr.Multiaddr, 0, len(publicAddrs)+len(otherAddrs)+len(privateAddrs))
-	result = append(result, publicAddrs...)
-	result = append(result, otherAddrs...)
-	result = append(result, privateAddrs...)
-	return multiaddr.Unique(result)
-}
-
 func shouldReplaceLocalListenerAddr(addr multiaddr.Multiaddr, tcpPort int, udpPort int) bool {
 	if addr == nil {
 		return false
@@ -2931,28 +3782,16 @@ func parseIPv4String(raw string) string {
 	return ip4.String()
 }
 
-func buildConcreteLANListenerAddrs(localIP string, tcpPort int, udpPort int) []multiaddr.Multiaddr {
-	localIP = parseIPv4String(localIP)
-
-	addrs := make([]multiaddr.Multiaddr, 0, 4)
+func buildWildcardListenerAddrs(tcpPort int, udpPort int) []multiaddr.Multiaddr {
+	addrs := make([]multiaddr.Multiaddr, 0, 2)
 	if tcpPort > 0 {
 		if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", tcpPort)); err == nil {
 			addrs = append(addrs, addr)
-		}
-		if localIP != "" {
-			if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/tcp/%d", localIP, tcpPort)); err == nil {
-				addrs = append(addrs, addr)
-			}
 		}
 	}
 	if udpPort > 0 {
 		if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/0.0.0.0/udp/%d/quic-v1", udpPort)); err == nil {
 			addrs = append(addrs, addr)
-		}
-		if localIP != "" {
-			if addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%d/quic-v1", localIP, udpPort)); err == nil {
-				addrs = append(addrs, addr)
-			}
 		}
 	}
 	return multiaddr.Unique(addrs)
@@ -2998,15 +3837,15 @@ func splitListenerAddrsByTransport(addrs []multiaddr.Multiaddr) (tcpAddrs []mult
 	return multiaddr.Unique(tcpAddrs), multiaddr.Unique(quicAddrs)
 }
 
-func (n *MobileNode) listenOnAddrsLocked(trace string, stage string, addrs []multiaddr.Multiaddr) {
-	if n == nil || n.h == nil || n.h.Network() == nil || len(addrs) == 0 {
+func listenOnAddrs(h host.Host, trace string, stage string, addrs []multiaddr.Multiaddr) {
+	if h == nil || h.Network() == nil || len(addrs) == 0 {
 		return
 	}
 	for _, addr := range addrs {
 		if addr == nil {
 			continue
 		}
-		if err := n.h.Network().Listen(addr); err != nil {
+		if err := h.Network().Listen(addr); err != nil {
 			logConnectTrace(trace, "%s: Listen 失败 addr=%s err=%v", stage, addr, err)
 			continue
 		}
@@ -3014,12 +3853,12 @@ func (n *MobileNode) listenOnAddrsLocked(trace string, stage string, addrs []mul
 	}
 }
 
-func (n *MobileNode) repairMissingQUICBaselineLocked(trace string, desiredLocal []multiaddr.Multiaddr) {
-	if n == nil || n.h == nil || n.h.Network() == nil || len(desiredLocal) == 0 {
+func repairMissingQUICBaseline(h host.Host, tcpPort int, udpPort int, trace string, desiredLocal []multiaddr.Multiaddr) {
+	if h == nil || h.Network() == nil || len(desiredLocal) == 0 {
 		return
 	}
 
-	currentState := getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort)
+	currentState := getListenerTransportState(nil, h, tcpPort, udpPort)
 	if currentState.HasQUIC() {
 		return
 	}
@@ -3029,11 +3868,11 @@ func (n *MobileNode) repairMissingQUICBaselineLocked(trace string, desiredLocal 
 		"listener repair quic baseline: trigger currentState=%s desired=%s listenAddrs=%s",
 		currentState.DebugString(),
 		formatMultiaddrs(desiredLocal),
-		formatMultiaddrs(n.h.Network().ListenAddresses()),
+		formatMultiaddrs(h.Network().ListenAddresses()),
 	)
 
-	if sw, ok := n.h.Network().(*swarm.Swarm); ok {
-		visibleLocal := filterConcreteLANListenerAddrs(n.h.Network().ListenAddresses(), n.tcpPort, n.udpPort)
+	if sw, ok := h.Network().(*swarm.Swarm); ok {
+		visibleLocal := filterConcreteLANListenerAddrs(h.Network().ListenAddresses(), tcpPort, udpPort)
 		if len(visibleLocal) > 0 {
 			logConnectTrace(trace, "listener repair quic baseline: closing visible local listeners=%s", formatMultiaddrs(visibleLocal))
 			sw.ListenClose(visibleLocal...)
@@ -3042,7 +3881,7 @@ func (n *MobileNode) repairMissingQUICBaselineLocked(trace string, desiredLocal 
 	}
 
 	for attempt := 1; attempt <= quicListenerRestoreAttempts; attempt++ {
-		currentState = getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort)
+		currentState = getListenerTransportState(nil, h, tcpPort, udpPort)
 		if currentState.HasQUIC() {
 			break
 		}
@@ -3057,7 +3896,7 @@ func (n *MobileNode) repairMissingQUICBaselineLocked(trace string, desiredLocal 
 			currentState.DebugString(),
 			formatMultiaddrs(desiredLocal),
 		)
-		if err := n.h.Network().Listen(desiredLocal...); err != nil {
+		if err := h.Network().Listen(desiredLocal...); err != nil {
 			logConnectTrace(trace, "listener repair quic baseline: batch Listen 失败 desired=%s err=%v", formatMultiaddrs(desiredLocal), err)
 		} else {
 			logConnectTrace(trace, "listener repair quic baseline: batch Listen 成功 desired=%s", formatMultiaddrs(desiredLocal))
@@ -3067,8 +3906,8 @@ func (n *MobileNode) repairMissingQUICBaselineLocked(trace string, desiredLocal 
 	logConnectTrace(
 		trace,
 		"listener repair quic baseline: done state=%s listenAddrs=%s",
-		getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort).DebugString(),
-		formatMultiaddrs(n.h.Network().ListenAddresses()),
+		getListenerTransportState(nil, h, tcpPort, udpPort).DebugString(),
+		formatMultiaddrs(h.Network().ListenAddresses()),
 	)
 }
 
@@ -3105,22 +3944,122 @@ func diffMultiaddrs(current []multiaddr.Multiaddr, previous []multiaddr.Multiadd
 	return added, removed
 }
 
-func (n *MobileNode) refreshConcreteLANListenersLocked(trace string, oldLANIP string, newLANIP string) error {
-	if n == nil || n.h == nil || n.h.Network() == nil {
+// emitAdvertisedAddrUpdate publishes an authenticated address change when an
+// Android network switch changes AddrsFactory output without changing wildcard
+// listeners. The normal libp2p listener path emits this automatically; the
+// manual refresh path must do the equivalent so Identify Push reaches peers.
+func emitAdvertisedAddrUpdate(h host.Host, before []multiaddr.Multiaddr, after []multiaddr.Multiaddr) error {
+	if h == nil {
+		return fmt.Errorf("host unavailable")
+	}
+	added, removed := diffMultiaddrs(after, before)
+	if len(added) == 0 && len(removed) == 0 {
 		return nil
 	}
 
-	current := n.h.Network().ListenAddresses()
-	currentConcrete := filterConcreteLANListenerAddrs(current, n.tcpPort, n.udpPort)
-	desiredConcrete := buildConcreteLANListenerAddrs(newLANIP, n.tcpPort, n.udpPort)
+	privateKey := h.Peerstore().PrivKey(h.ID())
+	if privateKey == nil {
+		return fmt.Errorf("local private key unavailable")
+	}
+	peerRecord := peer.PeerRecordFromAddrInfo(peer.AddrInfo{
+		ID:    h.ID(),
+		Addrs: multiaddr.Unique(after),
+	})
+	signedRecord, err := record.Seal(peerRecord, privateKey)
+	if err != nil {
+		return fmt.Errorf("sign local address record: %w", err)
+	}
+	certifiedBook, ok := peerstore.GetCertifiedAddrBook(h.Peerstore())
+	if !ok {
+		return fmt.Errorf("peerstore does not support certified address records")
+	}
+	if _, err := certifiedBook.ConsumePeerRecord(signedRecord, peerstore.PermanentAddrTTL); err != nil {
+		return fmt.Errorf("store local signed address record: %w", err)
+	}
+
+	current := make([]event.UpdatedAddress, 0, len(after))
+	for _, addr := range multiaddr.Unique(after) {
+		action := event.Maintained
+		if containsAddr(added, addr) {
+			action = event.Added
+		}
+		current = append(current, event.UpdatedAddress{Address: addr, Action: action})
+	}
+	removedUpdates := make([]event.UpdatedAddress, 0, len(removed))
+	for _, addr := range removed {
+		removedUpdates = append(removedUpdates, event.UpdatedAddress{Address: addr, Action: event.Removed})
+	}
+
+	emitter, err := h.EventBus().Emitter(new(event.EvtLocalAddressesUpdated))
+	if err != nil {
+		return fmt.Errorf("create local address update emitter: %w", err)
+	}
+	defer emitter.Close()
+	return emitter.Emit(event.EvtLocalAddressesUpdated{
+		Diffs:            true,
+		Current:          current,
+		Removed:          removedUpdates,
+		SignedPeerRecord: signedRecord,
+	})
+}
+
+// invalidateInterfaceListenAddressCache makes Swarm resolve wildcard listeners
+// against the current Android interfaces on the next Identify observation.
+// In go-libp2p v0.48.0, an empty ListenClose invalidates only that cache and
+// matches no listener, so active TCP/QUIC listeners remain untouched.
+func invalidateInterfaceListenAddressCache(n network.Network) bool {
+	sw, ok := n.(*swarm.Swarm)
+	if !ok {
+		return false
+	}
+	sw.ListenClose()
+	return true
+}
+
+func refreshConcreteLANListenersForNetworkChange(h host.Host, tcpPort int, udpPort int, trace string) error {
+	if err := refreshConcreteLANListeners(h, tcpPort, udpPort, trace); err != nil {
+		return err
+	}
+
+	sw, ok := h.Network().(*swarm.Swarm)
+	if !ok {
+		return fmt.Errorf("TCP listener rebind requires libp2p swarm, got %T", h.Network())
+	}
+	desiredTCP, _ := splitListenerAddrsByTransport(buildWildcardListenerAddrs(tcpPort, udpPort))
+	if len(desiredTCP) == 0 {
+		return fmt.Errorf("TCP listener rebind has no wildcard address")
+	}
+
+	logConnectTrace(trace, "listener network transition: closing tcp=%s", formatMultiaddrs(desiredTCP))
+	sw.ListenClose(desiredTCP...)
+	for _, addr := range h.Network().ListenAddresses() {
+		for _, closedAddr := range desiredTCP {
+			if addr.Equal(closedAddr) {
+				return fmt.Errorf("TCP listener remained after close: %s", addr)
+			}
+		}
+	}
+	if err := h.Network().Listen(desiredTCP...); err != nil {
+		return fmt.Errorf("rebind TCP listener: %w", err)
+	}
+	logConnectTrace(trace, "listener network transition: rebound tcp=%s", formatMultiaddrs(desiredTCP))
+	return nil
+}
+
+func refreshConcreteLANListeners(h host.Host, tcpPort int, udpPort int, trace string) error {
+	if h == nil || h.Network() == nil {
+		return fmt.Errorf("listener baseline unavailable: host network is nil")
+	}
+
+	current := h.Network().ListenAddresses()
+	currentConcrete := filterConcreteLANListenerAddrs(current, tcpPort, udpPort)
+	desiredConcrete := buildWildcardListenerAddrs(tcpPort, udpPort)
 	toAdd, toRemove := diffMultiaddrs(desiredConcrete, currentConcrete)
-	beforeState := getListenerTransportState(current, n.h, n.tcpPort, n.udpPort)
+	beforeState := getListenerTransportState(current, h, tcpPort, udpPort)
 	desiredTCP, desiredQUIC := splitListenerAddrsByTransport(desiredConcrete)
 
 	logConnectTrace(trace,
-		"listener soft reset: oldLAN=%s newLAN=%s current=%s desired=%s add=%s remove=%s beforeState=%s",
-		oldLANIP,
-		newLANIP,
+		"listener soft reset: current=%s desired=%s add=%s remove=%s beforeState=%s",
 		formatMultiaddrs(currentConcrete),
 		formatMultiaddrs(desiredConcrete),
 		formatMultiaddrs(toAdd),
@@ -3128,29 +4067,29 @@ func (n *MobileNode) refreshConcreteLANListenersLocked(trace string, oldLANIP st
 		beforeState.DebugString(),
 	)
 
-	if sw, ok := n.h.Network().(*swarm.Swarm); ok {
+	if sw, ok := h.Network().(*swarm.Swarm); ok {
 		if len(toRemove) > 0 {
 			sw.ListenClose(toRemove...)
 		}
 	}
 
-	afterClose := n.h.Network().ListenAddresses()
-	afterCloseConcrete := filterConcreteLANListenerAddrs(afterClose, n.tcpPort, n.udpPort)
+	afterClose := h.Network().ListenAddresses()
+	afterCloseConcrete := filterConcreteLANListenerAddrs(afterClose, tcpPort, udpPort)
 	currentTCP, currentQUIC := splitListenerAddrsByTransport(afterCloseConcrete)
 	missingTCP, _ := diffMultiaddrs(desiredTCP, currentTCP)
 	if len(missingTCP) > 0 {
-		n.listenOnAddrsLocked(trace, "listener ensure tcp", missingTCP)
+		listenOnAddrs(h, trace, "listener ensure tcp", missingTCP)
 	}
 
 	for attempt := 1; attempt <= quicListenerRestoreAttempts; attempt++ {
-		currentState := getListenerTransportState(nil, n.h, n.tcpPort, n.udpPort)
+		currentState := getListenerTransportState(nil, h, tcpPort, udpPort)
 		if currentState.HasQUIC() || len(desiredQUIC) == 0 {
 			break
 		}
 		if attempt > 1 {
 			time.Sleep(quicListenerRestoreRetryDelay)
 		}
-		currentLocal := filterConcreteLANListenerAddrs(n.h.Network().ListenAddresses(), n.tcpPort, n.udpPort)
+		currentLocal := filterConcreteLANListenerAddrs(h.Network().ListenAddresses(), tcpPort, udpPort)
 		_, currentQUIC = splitListenerAddrsByTransport(currentLocal)
 		missingQUIC, _ := diffMultiaddrs(desiredQUIC, currentQUIC)
 		if len(missingQUIC) == 0 {
@@ -3164,11 +4103,11 @@ func (n *MobileNode) refreshConcreteLANListenersLocked(trace string, oldLANIP st
 			currentState.DebugString(),
 			formatMultiaddrs(missingQUIC),
 		)
-		n.listenOnAddrsLocked(trace, "listener ensure quic", missingQUIC)
+		listenOnAddrs(h, trace, "listener ensure quic", missingQUIC)
 	}
 
-	afterAddrs := n.h.Network().ListenAddresses()
-	afterState := getListenerTransportState(afterAddrs, n.h, n.tcpPort, n.udpPort)
+	afterAddrs := h.Network().ListenAddresses()
+	afterState := getListenerTransportState(afterAddrs, h, tcpPort, udpPort)
 	if !afterState.HasQUIC() && len(desiredQUIC) > 0 {
 		logConnectTrace(
 			trace,
@@ -3177,11 +4116,23 @@ func (n *MobileNode) refreshConcreteLANListenersLocked(trace string, oldLANIP st
 			formatMultiaddrs(afterAddrs),
 			afterState.DebugString(),
 		)
-		n.repairMissingQUICBaselineLocked(trace, desiredConcrete)
-		afterAddrs = n.h.Network().ListenAddresses()
-		afterState = getListenerTransportState(afterAddrs, n.h, n.tcpPort, n.udpPort)
+		repairMissingQUICBaseline(h, tcpPort, udpPort, trace, desiredConcrete)
+		afterAddrs = h.Network().ListenAddresses()
+		afterState = getListenerTransportState(afterAddrs, h, tcpPort, udpPort)
 	}
 	logConnectTrace(trace, "listener soft reset: after=%s afterState=%s", formatMultiaddrs(afterAddrs), afterState.DebugString())
+	if (len(desiredTCP) > 0 && !afterState.HasTCP()) || (len(desiredQUIC) > 0 && !afterState.HasQUIC()) {
+		return fmt.Errorf(
+			"listener baseline incomplete: tcp=%t quic=%t desired_tcp=%d desired_quic=%d",
+			afterState.HasTCP(),
+			afterState.HasQUIC(),
+			len(desiredTCP),
+			len(desiredQUIC),
+		)
+	}
+	if invalidateInterfaceListenAddressCache(h.Network()) {
+		logConnectTrace(trace, "listener soft reset: invalidated interface listen address cache")
+	}
 	return nil
 }
 
