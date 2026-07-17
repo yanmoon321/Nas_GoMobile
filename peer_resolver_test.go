@@ -41,6 +41,28 @@ func TestPeerResolverUsesDirectoryBeforeFallbackSources(t *testing.T) {
 	}
 }
 
+func TestPeerResolverRejectsTypedNilSource(t *testing.T) {
+	var source *fakePeerResolverSource
+	if _, err := newPeerResolver(peerResolverConfig{
+		tombstones: newFakePeerRecordTombstoneRepository(),
+		sources:    []peerResolverSource{source},
+		now:        time.Now,
+	}); err == nil {
+		t.Fatal("typed-nil resolver source accepted")
+	}
+}
+
+func TestPeerResolverRejectsTypedNilTombstoneRepository(t *testing.T) {
+	var store *fakePeerRecordTombstoneRepository
+	if _, err := newPeerResolver(peerResolverConfig{
+		tombstones: store,
+		sources:    []peerResolverSource{fakeResolverErrorSource(peerAddressSourceDirectory, errPeerResolverSourceNotFound)},
+		now:        time.Now,
+	}); err == nil {
+		t.Fatal("typed-nil tombstone repository accepted")
+	}
+}
+
 func TestPeerResolverFallsBackToDHTAfterDirectoryAndIdentifyUnavailable(t *testing.T) {
 	target := newTestPeerID(t)
 	now := time.Unix(1_720_000_000, 0)
@@ -133,6 +155,113 @@ func TestPeerResolverRejectsInvalidAuthorityWithoutFallback(t *testing.T) {
 	}
 	if dht.callCount() != 0 {
 		t.Fatalf("DHT called after authority rejection: %d", dht.callCount())
+	}
+}
+
+func TestPeerResolverClassifiesAdapterInvalidDataWithoutOperationalFallback(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+
+	directory := fakeResolverErrorSource(peerAddressSourceDirectory, errors.Join(errPeerResolverSourceInvalid, errPeerResolverSourceNotFound))
+	dht := &fakePeerResolverSource{source: peerAddressSourceDHT}
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), directory, dht)
+	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverAuthorityRejected) {
+		t.Fatalf("invalid directory error = %v", err)
+	}
+	if dht.callCount() != 0 {
+		t.Fatalf("DHT called after invalid authority: %d", dht.callCount())
+	}
+
+	dht = fakeResolverErrorSource(peerAddressSourceDHT, errors.Join(errPeerResolverSourceInvalid, errPeerResolverSourceNotFound))
+	legacy := fakeResolverErrorSource(peerAddressSourceLegacy, errPeerResolverSourceNotFound)
+	resolver = mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), dht, legacy)
+	result, err := resolver.resolve(context.Background(), target)
+	if !errors.Is(err, errPeerResolverInvalidDiscovery) {
+		t.Fatalf("invalid low-trust source error = %v", err)
+	}
+	if len(result.attempts) != 2 || result.attempts[0].status != peerResolutionSourceRejected {
+		t.Fatalf("invalid source diagnostics = %+v", result.attempts)
+	}
+}
+
+func TestPeerResolverKeepsInvalidAuthorityPriorityAtSourceDeadline(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	directory := &fakePeerResolverSource{source: peerAddressSourceDirectory}
+	directory.resolveFunc = func(ctx context.Context, _ peer.ID, _ peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		<-ctx.Done()
+		return ResolvedPeerRecord{}, errPeerResolverSourceInvalid
+	}
+	dht := &fakePeerResolverSource{source: peerAddressSourceDHT}
+	resolver, err := newPeerResolver(peerResolverConfig{
+		tombstones:    newFakePeerRecordTombstoneRepository(),
+		sources:       []peerResolverSource{directory, dht},
+		now:           func() time.Time { return now },
+		sourceTimeout: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverAuthorityRejected) {
+		t.Fatalf("deadline plus invalid authority = %v", err)
+	}
+	if dht.callCount() != 0 {
+		t.Fatalf("DHT called after deadline plus invalid authority: %d", dht.callCount())
+	}
+}
+
+func TestPeerResolverRejectsCommitLeaseFromNonIdentifySource(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	directory := &fakePeerResolverSource{source: peerAddressSourceDirectory}
+	directory.resolveFunc = func(_ context.Context, got peer.ID, _ peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		return mustDirectoryRecord(t, got, "/ip4/192.0.2.99/tcp/4001", 1, 1, now, now.Add(5*time.Minute)), nil
+	}
+	directory.commitLease = func(context.Context) (func(), error) { return func() {}, nil }
+	store := newFakePeerRecordTombstoneRepository()
+	resolver := mustPeerResolver(t, now, store, directory)
+	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverAuthorityRejected) {
+		t.Fatalf("directory commit lease error = %v", err)
+	}
+	if store.saveCount() != 0 {
+		t.Fatalf("directory with illegal lease persisted %d times", store.saveCount())
+	}
+}
+
+func TestPeerResolverRejectsIdentifyResultWithoutCommitLease(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify}
+	identify.resolveFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		return mustObservedRecord(t, got, got, "/ip4/198.51.100.116/tcp/4001", peerAddressSourceIdentify, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)), nil
+	}
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), identify)
+	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverInvalidDiscovery) {
+		t.Fatalf("identify without commit lease = %v", err)
+	}
+}
+
+func TestPeerResolverReleasesIdentifyLeaseWhenCallerCancelsDuringAcquire(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify}
+	identify.resolveFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		return mustObservedRecord(t, got, got, "/ip4/198.51.100.115/tcp/4001", peerAddressSourceIdentify, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)), nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	released := make(chan struct{}, 1)
+	identify.commitLease = func(context.Context) (func(), error) {
+		cancel()
+		return func() { released <- struct{}{} }, nil
+	}
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), identify)
+	if _, err := resolver.resolve(ctx, target); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel during lease acquire = %v", err)
+	}
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("identify lease was not eventually released")
 	}
 }
 
@@ -681,6 +810,7 @@ type fakePeerResolverSource struct {
 	mu          sync.Mutex
 	source      peerAddressSource
 	calls       int
+	commitLease peerResolverCommitLease
 	resolveFunc func(context.Context, peer.ID, peerResolverSourceQuery) (ResolvedPeerRecord, error)
 }
 
@@ -688,15 +818,16 @@ func (s *fakePeerResolverSource) addressSource() peerAddressSource {
 	return s.source
 }
 
-func (s *fakePeerResolverSource) resolve(ctx context.Context, target peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+func (s *fakePeerResolverSource) resolve(ctx context.Context, target peer.ID, query peerResolverSourceQuery) (peerResolverSourceResult, error) {
 	s.mu.Lock()
 	s.calls++
 	resolveFunc := s.resolveFunc
 	s.mu.Unlock()
 	if resolveFunc == nil {
-		return ResolvedPeerRecord{}, errPeerResolverSourceNotFound
+		return peerResolverSourceResult{}, errPeerResolverSourceNotFound
 	}
-	return resolveFunc(ctx, target, query)
+	record, err := resolveFunc(ctx, target, query)
+	return peerResolverSourceResult{record: record, commitLease: s.commitLease}, err
 }
 
 func (s *fakePeerResolverSource) callCount() int {

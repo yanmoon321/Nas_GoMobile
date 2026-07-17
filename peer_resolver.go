@@ -15,6 +15,7 @@ import (
 var (
 	errPeerResolverSourceNotFound         = errors.New("peer resolver source not found")
 	errPeerResolverSourceUnavailable      = errors.New("peer resolver source unavailable")
+	errPeerResolverSourceInvalid          = errors.New("peer resolver source returned invalid data")
 	errPeerResolverPeerNotFound           = errors.New("peer not found")
 	errPeerResolverDiscoveryUnavailable   = errors.New("peer discovery unavailable")
 	errPeerResolverInvalidDiscovery       = errors.New("invalid peer discovery result")
@@ -34,9 +35,16 @@ type peerResolverSourceQuery struct {
 	sourceVersion    uint64
 }
 
+type peerResolverCommitLease func(context.Context) (func(), error)
+
+type peerResolverSourceResult struct {
+	record      ResolvedPeerRecord
+	commitLease peerResolverCommitLease
+}
+
 type peerResolverSource interface {
 	addressSource() peerAddressSource
-	resolve(context.Context, peer.ID, peerResolverSourceQuery) (ResolvedPeerRecord, error)
+	resolve(context.Context, peer.ID, peerResolverSourceQuery) (peerResolverSourceResult, error)
 }
 
 type peerRecordTombstoneRepository interface {
@@ -107,7 +115,7 @@ type peerResolverCall struct {
 }
 
 func newPeerResolver(config peerResolverConfig) (*peerResolver, error) {
-	if config.tombstones == nil || config.now == nil || len(config.sources) == 0 {
+	if isNilResolverDependency(config.tombstones) || config.now == nil || len(config.sources) == 0 {
 		return nil, errResolvedPeerRecordInvalid
 	}
 	if config.maxPeerStates == 0 {
@@ -126,7 +134,7 @@ func newPeerResolver(config peerResolverConfig) (*peerResolver, error) {
 	sources := append([]peerResolverSource(nil), config.sources...)
 	seen := make(map[peerAddressSource]struct{}, len(sources))
 	for _, source := range sources {
-		if source == nil || !isPeerResolverSource(source.addressSource()) {
+		if isNilResolverDependency(source) || !isPeerResolverSource(source.addressSource()) {
 			return nil, errResolvedPeerRecordInvalid
 		}
 		if _, duplicate := seen[source.addressSource()]; duplicate {
@@ -299,11 +307,17 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 		if r.sourceTimeout > 0 {
 			sourceContext, cancelSource = context.WithTimeout(ctx, r.sourceTimeout)
 		}
-		record, sourceErr := source.resolve(sourceContext, target, query)
+		sourceResult, sourceErr := source.resolve(sourceContext, target, query)
 		sourceContextErr := sourceContext.Err()
 		cancelSource()
 		if err := ctx.Err(); err != nil {
 			return result, err
+		}
+		if sourceErr != nil && errors.Is(sourceErr, errPeerResolverSourceInvalid) {
+			if terminal := recordPeerResolverSourceFailure(&result, addressSource, sourceErr, &anyUnavailable, &anyRejected); terminal != nil {
+				return result, terminal
+			}
+			continue
 		}
 		if sourceContextErr != nil {
 			anyUnavailable = true
@@ -311,22 +325,15 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 			continue
 		}
 		if sourceErr != nil {
-			switch {
-			case errors.Is(sourceErr, errPeerResolverSourceNotFound):
-				result.attempts = append(result.attempts, sourceAttempt(addressSource, peerResolutionSourceNotFound, 0))
-			case errors.Is(sourceErr, errPeerResolverSourceUnavailable),
-				errors.Is(sourceErr, context.Canceled),
-				errors.Is(sourceErr, context.DeadlineExceeded),
-				sourceContextErr != nil:
-				anyUnavailable = true
-				result.attempts = append(result.attempts, sourceAttempt(addressSource, peerResolutionSourceUnavailable, 0))
-			default:
-				if addressSource == peerAddressSourceDirectory {
-					result.attempts = append(result.attempts, sourceAttempt(addressSource, peerResolutionSourceRejected, 0))
-					return result, joinPeerResolverError(errPeerResolverAuthorityRejected, sourceErr)
-				}
-				anyUnavailable = true
-				result.attempts = append(result.attempts, sourceAttempt(addressSource, peerResolutionSourceUnavailable, 0))
+			if terminal := recordPeerResolverSourceFailure(&result, addressSource, sourceErr, &anyUnavailable, &anyRejected); terminal != nil {
+				return result, terminal
+			}
+			continue
+		}
+		record := sourceResult.record
+		if addressSource == peerAddressSourceIdentify && sourceResult.commitLease == nil {
+			if terminal := recordPeerResolverSourceFailure(&result, addressSource, errPeerResolverSourceInvalid, &anyUnavailable, &anyRejected); terminal != nil {
+				return result, terminal
 			}
 			continue
 		}
@@ -340,7 +347,49 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 			continue
 		}
 
+		var releaseLease func()
+		if sourceResult.commitLease != nil {
+			if addressSource != peerAddressSourceIdentify {
+				if terminal := recordPeerResolverSourceFailure(&result, addressSource, errPeerResolverSourceInvalid, &anyUnavailable, &anyRejected); terminal != nil {
+					return result, terminal
+				}
+				continue
+			}
+			leaseContext := ctx
+			cancelLease := func() {}
+			if r.sourceTimeout > 0 {
+				leaseContext, cancelLease = context.WithTimeout(ctx, r.sourceTimeout)
+			}
+			var leaseErr error
+			releaseLease, leaseErr = sourceResult.commitLease(leaseContext)
+			cancelLease()
+			if err := ctx.Err(); err != nil {
+				if releaseLease != nil {
+					releaseLease()
+				}
+				return result, err
+			}
+			if leaseErr != nil {
+				if releaseLease != nil {
+					releaseLease()
+				}
+				if terminal := recordPeerResolverSourceFailure(&result, addressSource, leaseErr, &anyUnavailable, &anyRejected); terminal != nil {
+					return result, terminal
+				}
+				continue
+			}
+			if releaseLease == nil {
+				if terminal := recordPeerResolverSourceFailure(&result, addressSource, errPeerResolverSourceInvalid, &anyUnavailable, &anyRejected); terminal != nil {
+					return result, terminal
+				}
+				continue
+			}
+		}
+
 		decision, acceptErr := state.records.accept(record, r.now())
+		if releaseLease != nil {
+			releaseLease()
+		}
 		if acceptErr != nil {
 			result.attempts = append(result.attempts, sourceAttempt(addressSource, peerResolutionSourceRejected, 0))
 			if addressSource == peerAddressSourceDirectory {
@@ -385,6 +434,38 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 		return result, errPeerResolverDiscoveryUnavailable
 	}
 	return result, errPeerResolverPeerNotFound
+}
+
+func recordPeerResolverSourceFailure(
+	result *peerResolution,
+	source peerAddressSource,
+	sourceErr error,
+	anyUnavailable *bool,
+	anyRejected *bool,
+) error {
+	switch {
+	case errors.Is(sourceErr, errPeerResolverSourceInvalid):
+		result.attempts = append(result.attempts, sourceAttempt(source, peerResolutionSourceRejected, 0))
+		if source == peerAddressSourceDirectory {
+			return joinPeerResolverError(errPeerResolverAuthorityRejected, sourceErr)
+		}
+		*anyRejected = true
+	case errors.Is(sourceErr, errPeerResolverSourceUnavailable),
+		errors.Is(sourceErr, context.Canceled),
+		errors.Is(sourceErr, context.DeadlineExceeded):
+		*anyUnavailable = true
+		result.attempts = append(result.attempts, sourceAttempt(source, peerResolutionSourceUnavailable, 0))
+	case errors.Is(sourceErr, errPeerResolverSourceNotFound):
+		result.attempts = append(result.attempts, sourceAttempt(source, peerResolutionSourceNotFound, 0))
+	default:
+		if source == peerAddressSourceDirectory {
+			result.attempts = append(result.attempts, sourceAttempt(source, peerResolutionSourceRejected, 0))
+			return joinPeerResolverError(errPeerResolverAuthorityRejected, sourceErr)
+		}
+		*anyUnavailable = true
+		result.attempts = append(result.attempts, sourceAttempt(source, peerResolutionSourceUnavailable, 0))
+	}
+	return nil
 }
 
 func sourceAttempt(source peerAddressSource, status peerResolutionSourceStatus, decision peerRecordDecision) peerResolutionSourceAttempt {
