@@ -1,0 +1,4 @@
+[submodule "third_party/go-libp2p"]
+	path = third_party/go-libp2p
+	url = https://github.com/yanmoon321/go-libp2p.git
+	branch = wxb-v0.48.0

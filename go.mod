@@ -2,6 +2,8 @@ module nasapp
 
 go 1.25.7
 
+replace github.com/libp2p/go-libp2p => ./third_party/go-libp2p
+
 replace github.com/multiformats/go-multiaddr => ./third_party/go-multiaddr
 
 require golang.org/x/mobile v0.0.0-20251126181937-5c265dc024c4

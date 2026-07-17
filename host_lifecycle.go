@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -127,6 +128,9 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{relayAddrInfo}),
 		libp2p.EnableHolePunching(
 			holepunch.WithTracer(&mobileHolePunchTracer{node: n, hostLifecycleToken: hostLifecycleToken}),
+			holepunch.WithDirectConnectionValidator(
+				newDirectConnectionValidator(3*time.Second),
+			),
 		),
 		libp2p.EnableAutoNATv2(),
 		libp2p.ForceReachabilityPrivate(),
