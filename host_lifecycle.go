@@ -10,6 +10,7 @@ import (
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/host/autorelay"
 	autonatv2 "github.com/libp2p/go-libp2p/p2p/protocol/autonatv2"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
@@ -98,8 +99,11 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		fmt.Println("生成新私钥，Flutter 需要保存")
 	}
 
-	relayAddrInfo := getDefaultRelayAddrInfo()
-	resourceManager, err := newMobileResourceManager(relayAddrInfo)
+	infrastructure, err := defaultPeerInfrastructureConfig()
+	if err != nil {
+		return nil, fmt.Errorf("加载 Peer 基础设施配置失败: %w", err)
+	}
+	resourceManager, err := newMobileResourceManager(infrastructure.relayPool)
 	if err != nil {
 		return nil, fmt.Errorf("创建移动端资源管理器失败: %w", err)
 	}
@@ -125,7 +129,10 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		libp2p.Identity(privKey),
 		libp2p.ListenAddrStrings(listenAddrs...),
 		libp2p.ResourceManager(resourceManager),
-		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{relayAddrInfo}),
+		libp2p.EnableAutoRelayWithStaticRelays(
+			infrastructure.relayPool,
+			autorelay.WithNumRelays(infrastructure.desiredRelayReservations),
+		),
 		libp2p.EnableHolePunching(
 			holepunch.WithTracer(&mobileHolePunchTracer{node: n, hostLifecycleToken: hostLifecycleToken}),
 			holepunch.WithDirectConnectionValidator(

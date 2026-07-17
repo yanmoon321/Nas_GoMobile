@@ -9,13 +9,13 @@ import (
 )
 
 func TestMobileConnectionRateLimiterKeepsTrustedRelayBurstBounded(t *testing.T) {
-	limiter := newMobileConnectionRateLimiter(peer.AddrInfo{
+	limiter := newMobileConnectionRateLimiter([]peer.AddrInfo{{
 		ID: peer.ID("relay"),
 		Addrs: []ma.Multiaddr{
 			ma.StringCast("/ip4/8.138.0.243/tcp/31003"),
 			ma.StringCast("/ip4/8.138.0.243/udp/31003/quic-v1"),
 		},
-	})
+	}})
 
 	var relayPrefixCount int
 	for _, prefixLimit := range limiter.NetworkPrefixLimits {
@@ -42,12 +42,12 @@ func TestMobileConnectionRateLimiterKeepsTrustedRelayBurstBounded(t *testing.T) 
 }
 
 func TestMobileConnectionRateLimiterPreservesDefaultLimitForOtherIPs(t *testing.T) {
-	limiter := newMobileConnectionRateLimiter(peer.AddrInfo{
+	limiter := newMobileConnectionRateLimiter([]peer.AddrInfo{{
 		ID: peer.ID("relay"),
 		Addrs: []ma.Multiaddr{
 			ma.StringCast("/ip4/8.138.0.243/tcp/31003"),
 		},
-	})
+	}})
 
 	untrustedIP := netip.MustParseAddr("203.0.113.10")
 	for attempt := 0; attempt < defaultUntrustedIPv4ConnectionBurst; attempt++ {
@@ -61,7 +61,7 @@ func TestMobileConnectionRateLimiterPreservesDefaultLimitForOtherIPs(t *testing.
 }
 
 func TestMobileConnectionRateLimiterPreservesLoopbackAndIPv6Defaults(t *testing.T) {
-	limiter := newMobileConnectionRateLimiter(peer.AddrInfo{})
+	limiter := newMobileConnectionRateLimiter(nil)
 
 	for attempt := 0; attempt < 100; attempt++ {
 		if !limiter.Allow(netip.MustParseAddr("127.0.0.1")) {
@@ -80,5 +80,28 @@ func TestMobileConnectionRateLimiterPreservesLoopbackAndIPv6Defaults(t *testing.
 	}
 	if limiter.Allow(untrustedIPv6) {
 		t.Fatalf("untrusted IPv6 attempt above default /56 burst %d was not limited", defaultUntrustedIPv4ConnectionBurst)
+	}
+}
+
+func TestMobileConnectionRateLimiterTrustsEveryRelayInPool(t *testing.T) {
+	limiter := newMobileConnectionRateLimiter([]peer.AddrInfo{
+		{ID: peer.ID("relay-a"), Addrs: []ma.Multiaddr{ma.StringCast("/ip4/192.0.2.10/tcp/31003")}},
+		{ID: peer.ID("relay-b"), Addrs: []ma.Multiaddr{ma.StringCast("/ip4/192.0.2.11/tcp/31003")}},
+	})
+
+	for _, relayIP := range []string{"192.0.2.10", "192.0.2.11"} {
+		prefix := netip.MustParsePrefix(relayIP + "/32")
+		found := false
+		for _, prefixLimit := range limiter.NetworkPrefixLimits {
+			if prefixLimit.Prefix == prefix {
+				found = true
+				if prefixLimit.RPS != trustedRelayConnectionRPS || prefixLimit.Burst != trustedRelayConnectionBurst {
+					t.Fatalf("relay %s limit = %+v", relayIP, prefixLimit.Limit)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("relay %s was not added to trusted prefixes", relayIP)
+		}
 	}
 }

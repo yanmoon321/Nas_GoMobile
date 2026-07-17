@@ -18,40 +18,42 @@ const (
 	trustedRelayConnectionRPS           = 4.0
 )
 
-func newMobileConnectionRateLimiter(relay peer.AddrInfo) *p2prate.Limiter {
-	// Keep go-libp2p's loopback exemptions; only the fixed relay gets a
+func newMobileConnectionRateLimiter(relays []peer.AddrInfo) *p2prate.Limiter {
+	// Keep go-libp2p's loopback exemptions; every configured relay gets a
 	// larger, still bounded bucket than untrusted remote addresses.
 	prefixes := []p2prate.PrefixLimit{
 		{Prefix: netip.MustParsePrefix("127.0.0.0/8"), Limit: p2prate.Limit{}},
 		{Prefix: netip.MustParsePrefix("::1/128"), Limit: p2prate.Limit{}},
 	}
-	seen := make(map[netip.Prefix]struct{}, len(relay.Addrs))
-	for _, addr := range relay.Addrs {
-		ip, err := manet.ToIP(addr)
-		if err != nil {
-			continue
+	seen := make(map[netip.Prefix]struct{})
+	for _, relay := range relays {
+		for _, addr := range relay.Addrs {
+			ip, err := manet.ToIP(addr)
+			if err != nil {
+				continue
+			}
+			parsed, ok := netip.AddrFromSlice(ip)
+			if !ok {
+				continue
+			}
+			parsed = parsed.Unmap()
+			bits := 128
+			if parsed.Is4() {
+				bits = 32
+			}
+			prefix := netip.PrefixFrom(parsed, bits)
+			if _, duplicate := seen[prefix]; duplicate {
+				continue
+			}
+			seen[prefix] = struct{}{}
+			prefixes = append(prefixes, p2prate.PrefixLimit{
+				Prefix: prefix,
+				Limit: p2prate.Limit{
+					RPS:   trustedRelayConnectionRPS,
+					Burst: trustedRelayConnectionBurst,
+				},
+			})
 		}
-		parsed, ok := netip.AddrFromSlice(ip)
-		if !ok {
-			continue
-		}
-		parsed = parsed.Unmap()
-		bits := 128
-		if parsed.Is4() {
-			bits = 32
-		}
-		prefix := netip.PrefixFrom(parsed, bits)
-		if _, duplicate := seen[prefix]; duplicate {
-			continue
-		}
-		seen[prefix] = struct{}{}
-		prefixes = append(prefixes, p2prate.PrefixLimit{
-			Prefix: prefix,
-			Limit: p2prate.Limit{
-				RPS:   trustedRelayConnectionRPS,
-				Burst: trustedRelayConnectionBurst,
-			},
-		})
 	}
 
 	return &p2prate.Limiter{
@@ -74,11 +76,11 @@ func newMobileConnectionRateLimiter(relay peer.AddrInfo) *p2prate.Limiter {
 	}
 }
 
-func newMobileResourceManager(relay peer.AddrInfo) (network.ResourceManager, error) {
+func newMobileResourceManager(relays []peer.AddrInfo) (network.ResourceManager, error) {
 	limits := rcmgr.DefaultLimits
 	libp2p.SetDefaultServiceLimits(&limits)
 	return rcmgr.NewResourceManager(
 		rcmgr.NewFixedLimiter(limits.AutoScale()),
-		rcmgr.WithConnRateLimiters(newMobileConnectionRateLimiter(relay)),
+		rcmgr.WithConnRateLimiters(newMobileConnectionRateLimiter(relays)),
 	)
 }
