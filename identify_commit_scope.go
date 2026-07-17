@@ -42,6 +42,19 @@ func (s *identifyConnectionState) clear() {
 	s.mu.Unlock()
 }
 
+func (s *identifyConnectionState) clearIfCurrent(expected peerIdentityConnection) bool {
+	if s == nil || !validPeerIdentityConnection(expected) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current != expected {
+		return false
+	}
+	s.current = peerIdentityConnection{}
+	return true
+}
+
 func (s *identifyConnectionState) withCurrent(expected peerIdentityConnection, commit func() error) error {
 	if s == nil || !validPeerIdentityConnection(expected) || commit == nil {
 		return errResolvedPeerRecordInvalid
