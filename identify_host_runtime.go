@@ -1,0 +1,205 @@
+package nasapp
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+)
+
+type identifyHostRuntimeConfig struct {
+	host           host.Host
+	hostInstanceID string
+	tombstones     peerRecordTombstoneRepository
+	now            func() time.Time
+	identifyTTL    time.Duration
+	sourceTimeout  time.Duration
+}
+
+// identifyHostRuntime keeps every Identify resolver component bound to one
+// immutable Host lifecycle. It never owns the Host or its connections.
+type identifyHostRuntime struct {
+	hostInstanceID string
+	rounds         *identifyNetworkRoundState
+	client         *hostIdentifyFreshSnapshotClient
+	source         *identifyResolverSource
+	resolver       *peerResolver
+	coordinator    *identifyNetworkChangeCoordinator
+	closeGate      chan struct{}
+
+	mu            sync.Mutex
+	closing       bool
+	closed        bool
+	adapterClosed bool
+	active        int
+	drained       chan struct{}
+}
+
+func newIdentifyHostRuntime(config identifyHostRuntimeConfig) (*identifyHostRuntime, error) {
+	if isNilResolverDependency(config.host) || config.hostInstanceID == "" ||
+		isNilResolverDependency(config.tombstones) || config.now == nil || config.identifyTTL <= 0 {
+		return nil, errResolvedPeerRecordInvalid
+	}
+	rounds := newIdentifyNetworkRoundState()
+	if _, err := rounds.start(config.hostInstanceID); err != nil {
+		return nil, err
+	}
+	client, err := newHostIdentifyFreshSnapshotClient(
+		config.host,
+		rounds,
+		config.now,
+		config.identifyTTL,
+	)
+	if err != nil {
+		_ = rounds.stop(context.Background(), config.hostInstanceID)
+		return nil, err
+	}
+	cleanup := func() {
+		_ = rounds.stop(context.Background(), config.hostInstanceID)
+		_ = client.Close()
+	}
+	source, err := newIdentifyResolverSource(client)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	resolver, err := newPeerResolver(peerResolverConfig{
+		tombstones:    config.tombstones,
+		sources:       []peerResolverSource{source},
+		now:           config.now,
+		sourceTimeout: config.sourceTimeout,
+	})
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	coordinator, err := newIdentifyNetworkChangeCoordinator(rounds, resolver, config.hostInstanceID)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	drained := make(chan struct{})
+	close(drained)
+	closeGate := make(chan struct{}, 1)
+	closeGate <- struct{}{}
+	return &identifyHostRuntime{
+		hostInstanceID: config.hostInstanceID,
+		rounds:         rounds,
+		client:         client,
+		source:         source,
+		resolver:       resolver,
+		coordinator:    coordinator,
+		closeGate:      closeGate,
+		drained:        drained,
+	}, nil
+}
+
+func (r *identifyHostRuntime) resolve(ctx context.Context, target peer.ID) (peerResolution, error) {
+	finish, err := r.beginOperation(ctx)
+	if err != nil {
+		return peerResolution{}, err
+	}
+	defer finish()
+	return r.resolver.resolve(ctx, target)
+}
+
+func (r *identifyHostRuntime) networkChange(
+	ctx context.Context,
+	refresh func(context.Context) error,
+) error {
+	finish, err := r.beginOperation(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish()
+	return r.coordinator.run(ctx, identifyRefreshModeNetworkChange, refresh)
+}
+
+func (r *identifyHostRuntime) currentRound() identifyObservationRound {
+	if r == nil || r.rounds == nil {
+		return identifyObservationRound{}
+	}
+	return r.rounds.current()
+}
+
+func (r *identifyHostRuntime) close(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	if ctx == nil {
+		return errIdentifyNetworkRoundUnavailable
+	}
+	select {
+	case <-r.closeGate:
+		defer func() { r.closeGate <- struct{}{} }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closing = true
+	r.mu.Unlock()
+
+	if err := r.coordinator.stop(ctx); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	adapterClosed := r.adapterClosed
+	r.mu.Unlock()
+	if !adapterClosed {
+		if err := r.client.CloseContext(ctx); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		r.adapterClosed = true
+		r.mu.Unlock()
+	}
+
+	r.mu.Lock()
+	drained := r.drained
+	r.mu.Unlock()
+	select {
+	case <-drained:
+		r.mu.Lock()
+		r.closed = true
+		r.mu.Unlock()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *identifyHostRuntime) beginOperation(ctx context.Context) (func(), error) {
+	if r == nil || ctx == nil {
+		return nil, errIdentifyNetworkRoundUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closing || r.closed {
+		return nil, errIdentifyNetworkRoundUnavailable
+	}
+	if r.active == 0 {
+		r.drained = make(chan struct{})
+	}
+	r.active++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			r.active--
+			if r.active == 0 {
+				close(r.drained)
+			}
+			r.mu.Unlock()
+		})
+	}, nil
+}

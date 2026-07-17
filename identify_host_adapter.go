@@ -39,6 +39,7 @@ type hostIdentifyFreshSnapshotClient struct {
 	cancel         context.CancelFunc
 	active         sync.WaitGroup
 	closeDone      chan struct{}
+	closeWaitOnce  sync.Once
 
 	mu     sync.Mutex
 	closed bool
@@ -195,29 +196,43 @@ func (c *hostIdentifyFreshSnapshotClient) commitScope(
 }
 
 func (c *hostIdentifyFreshSnapshotClient) Close() error {
+	return c.CloseContext(context.Background())
+}
+
+func (c *hostIdentifyFreshSnapshotClient) CloseContext(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
+	if ctx == nil {
+		return errPeerResolverSourceUnavailable
+	}
 	c.mu.Lock()
-	if c.closed {
-		closeDone := c.closeDone
-		c.mu.Unlock()
-		<-closeDone
-		return nil
+	firstClose := !c.closed
+	if firstClose {
+		c.closed = true
+		c.cancel()
+		for target, slot := range c.slots {
+			slot.state.clearIfCurrent(slot.binding)
+			delete(c.slots, target)
+		}
 	}
-	c.closed = true
-	c.cancel()
-	for target, slot := range c.slots {
-		slot.state.clearIfCurrent(slot.binding)
-		delete(c.slots, target)
-	}
+	closeDone := c.closeDone
 	c.mu.Unlock()
-	if c.host != nil && c.notifiee != nil {
+	if firstClose && c.host != nil && c.notifiee != nil {
 		c.host.Network().StopNotify(c.notifiee)
 	}
-	c.active.Wait()
-	close(c.closeDone)
-	return nil
+	c.closeWaitOnce.Do(func() {
+		go func() {
+			c.active.Wait()
+			close(closeDone)
+		}()
+	})
+	select {
+	case <-closeDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *hostIdentifyFreshSnapshotClient) beginFreshOperation(ctx context.Context) (context.Context, func(), error) {

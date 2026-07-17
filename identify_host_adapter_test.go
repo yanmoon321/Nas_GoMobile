@@ -53,6 +53,13 @@ type blockingIdentifyFreshService struct {
 	snapshot identify.FreshIdentifySnapshot
 }
 
+type stubbornIdentifyFreshService struct {
+	started  chan struct{}
+	release  <-chan struct{}
+	once     sync.Once
+	snapshot identify.FreshIdentifySnapshot
+}
+
 type identifyAdapterReplacementConn struct {
 	network.Conn
 	id string
@@ -70,6 +77,12 @@ func (s *blockingIdentifyFreshService) IdentifyConnFresh(ctx context.Context, _ 
 	case <-ctx.Done():
 		return identify.FreshIdentifySnapshot{}, ctx.Err()
 	}
+}
+
+func (s *stubbornIdentifyFreshService) IdentifyConnFresh(context.Context, network.Conn) (identify.FreshIdentifySnapshot, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	return s.snapshot, nil
 }
 
 func TestHostIdentifyClientResolvesThroughTwoRealHosts(t *testing.T) {
@@ -357,6 +370,51 @@ func TestHostIdentifyClientCloseCancelsInflightFresh(t *testing.T) {
 		close(release)
 		<-result
 		t.Fatal("adapter Close left fresh Identify running")
+	}
+}
+
+func TestHostIdentifyClientCloseContextCanResumeAfterDeadline(t *testing.T) {
+	local := newIdentifyAdapterTestHost(t)
+	remote := newIdentifyAdapterTestHost(t)
+	connectIdentifyAdapterTestHosts(t, local, remote)
+	connections := local.Network().ConnsToPeer(remote.ID())
+	if len(connections) == 0 {
+		t.Fatal("expected connected peer")
+	}
+
+	rounds := startIdentifyAdapterTestRound(t, local)
+	client, err := newHostIdentifyFreshSnapshotClient(local, rounds, time.Now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	started := make(chan struct{})
+	client.freshService = &stubbornIdentifyFreshService{
+		started: started,
+		release: release,
+		snapshot: identify.FreshIdentifySnapshot{
+			PeerID:       remote.ID(),
+			ConnectionID: connections[0].ID(),
+			ListenAddrs:  remote.Addrs(),
+		},
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, freshErr := client.fresh(context.Background(), remote.ID(), rounds.current())
+		result <- freshErr
+	}()
+	<-started
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelClose()
+	if err := client.CloseContext(closeCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first close = %v, want deadline", err)
+	}
+	close(release)
+	if err := <-result; !errors.Is(err, context.Canceled) && !errors.Is(err, errPeerResolverSourceUnavailable) {
+		t.Fatalf("fresh result after close = %v", err)
+	}
+	if err := client.CloseContext(context.Background()); err != nil {
+		t.Fatalf("retry close: %v", err)
 	}
 }
 
