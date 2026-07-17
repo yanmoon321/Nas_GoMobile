@@ -35,11 +35,9 @@ type peerResolverSourceQuery struct {
 	sourceVersion    uint64
 }
 
-type peerResolverCommitLease func(context.Context) (func(), error)
-
 type peerResolverSourceResult struct {
-	record      ResolvedPeerRecord
-	commitLease peerResolverCommitLease
+	record        ResolvedPeerRecord
+	identifyScope *identifyCommitScope
 }
 
 type peerResolverSource interface {
@@ -331,7 +329,13 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 			continue
 		}
 		record := sourceResult.record
-		if addressSource == peerAddressSourceIdentify && sourceResult.commitLease == nil {
+		if addressSource == peerAddressSourceIdentify && sourceResult.identifyScope == nil {
+			if terminal := recordPeerResolverSourceFailure(&result, addressSource, errPeerResolverSourceInvalid, &anyUnavailable, &anyRejected); terminal != nil {
+				return result, terminal
+			}
+			continue
+		}
+		if addressSource != peerAddressSourceIdentify && sourceResult.identifyScope != nil {
 			if terminal := recordPeerResolverSourceFailure(&result, addressSource, errPeerResolverSourceInvalid, &anyUnavailable, &anyRejected); terminal != nil {
 				return result, terminal
 			}
@@ -347,48 +351,33 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 			continue
 		}
 
-		var releaseLease func()
-		if sourceResult.commitLease != nil {
-			if addressSource != peerAddressSourceIdentify {
-				if terminal := recordPeerResolverSourceFailure(&result, addressSource, errPeerResolverSourceInvalid, &anyUnavailable, &anyRejected); terminal != nil {
-					return result, terminal
-				}
-				continue
-			}
-			leaseContext := ctx
-			cancelLease := func() {}
+		var decision peerRecordDecision
+		var acceptErr error
+		if sourceResult.identifyScope != nil {
+			scopeContext := ctx
+			cancelScope := func() {}
 			if r.sourceTimeout > 0 {
-				leaseContext, cancelLease = context.WithTimeout(ctx, r.sourceTimeout)
+				scopeContext, cancelScope = context.WithTimeout(ctx, r.sourceTimeout)
 			}
-			var leaseErr error
-			releaseLease, leaseErr = sourceResult.commitLease(leaseContext)
-			cancelLease()
-			if err := ctx.Err(); err != nil {
-				if releaseLease != nil {
-					releaseLease()
+			commitRan := false
+			scopeErr := sourceResult.identifyScope.run(scopeContext, func() error {
+				commitRan = true
+				decision, acceptErr = state.records.accept(record, r.now())
+				return acceptErr
+			})
+			cancelScope()
+			if !commitRan {
+				if err := ctx.Err(); err != nil {
+					return result, err
 				}
-				return result, err
-			}
-			if leaseErr != nil {
-				if releaseLease != nil {
-					releaseLease()
-				}
-				if terminal := recordPeerResolverSourceFailure(&result, addressSource, leaseErr, &anyUnavailable, &anyRejected); terminal != nil {
+				scopeErr = classifyIdentifyCommitScopeError(scopeErr)
+				if terminal := recordPeerResolverSourceFailure(&result, addressSource, scopeErr, &anyUnavailable, &anyRejected); terminal != nil {
 					return result, terminal
 				}
 				continue
 			}
-			if releaseLease == nil {
-				if terminal := recordPeerResolverSourceFailure(&result, addressSource, errPeerResolverSourceInvalid, &anyUnavailable, &anyRejected); terminal != nil {
-					return result, terminal
-				}
-				continue
-			}
-		}
-
-		decision, acceptErr := state.records.accept(record, r.now())
-		if releaseLease != nil {
-			releaseLease()
+		} else {
+			decision, acceptErr = state.records.accept(record, r.now())
 		}
 		if acceptErr != nil {
 			result.attempts = append(result.attempts, sourceAttempt(addressSource, peerResolutionSourceRejected, 0))
@@ -434,6 +423,19 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 		return result, errPeerResolverDiscoveryUnavailable
 	}
 	return result, errPeerResolverPeerNotFound
+}
+
+func classifyIdentifyCommitScopeError(err error) error {
+	switch {
+	case errors.Is(err, errIdentifyNetworkRoundStale),
+		errors.Is(err, errIdentifyNetworkRoundUnavailable),
+		errors.Is(err, errPeerResolverSourceUnavailable),
+		errors.Is(err, context.Canceled),
+		errors.Is(err, context.DeadlineExceeded):
+		return errors.Join(errPeerResolverSourceUnavailable, err)
+	default:
+		return errors.Join(errPeerResolverSourceInvalid, err)
+	}
 }
 
 func recordPeerResolverSourceFailure(

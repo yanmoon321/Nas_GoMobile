@@ -98,7 +98,7 @@ type identifyObservationRound struct {
 type identifyFreshSnapshotClient interface {
 	currentRound() identifyObservationRound
 	fresh(context.Context, peer.ID, identifyObservationRound) (identifyPeerSnapshot, error)
-	acquireCommitLease(context.Context, peer.ID, string, identifyObservationRound) (func(), error)
+	commitScope(peer.ID, string, identifyObservationRound) (identifyCommitScope, error)
 }
 
 type identifyResolverSource struct {
@@ -147,10 +147,14 @@ func (s *identifyResolverSource) resolve(ctx context.Context, target peer.ID, qu
 	if err != nil {
 		return peerResolverSourceResult{}, errors.Join(errPeerResolverSourceInvalid, err)
 	}
-	lease := func(ctx context.Context) (func(), error) {
-		return s.client.acquireCommitLease(ctx, target, snapshot.connectionID, round)
+	scope, err := s.client.commitScope(target, snapshot.connectionID, round)
+	if err != nil {
+		return peerResolverSourceResult{}, mapResolverSourceIOError(err)
 	}
-	return peerResolverSourceResult{record: record, commitLease: lease}, nil
+	if !scope.matches(target, snapshot.connectionID, round) {
+		return peerResolverSourceResult{}, fmt.Errorf("%w: identify commit scope mismatch", errPeerResolverSourceInvalid)
+	}
+	return peerResolverSourceResult{record: record, identifyScope: &scope}, nil
 }
 
 type dhtProviderBatch struct {

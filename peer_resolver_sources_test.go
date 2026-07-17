@@ -3,6 +3,7 @@ package nasapp
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,7 +158,7 @@ func TestIdentifyResolverSourceRequiresAuthenticatedCurrentConnection(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolved.commitLease(context.Background()); !errors.Is(err, errPeerResolverSourceUnavailable) {
+	if err := resolved.identifyScope.run(context.Background(), func() error { return nil }); !errors.Is(err, errPeerResolverSourceUnavailable) {
 		t.Fatalf("replaced identify connection = %v", err)
 	}
 }
@@ -299,12 +300,12 @@ func TestIdentifyResolverSourceCommitsOnlyWhileConnectionAndRoundAreCurrent(t *t
 	if err != nil || len(result.dialSet.candidates) != 1 {
 		t.Fatalf("current connection commit = %+v, %v", result, err)
 	}
-	if client.leaseAcquires != 2 || client.leaseReleases != 1 {
-		t.Fatalf("identify leases acquired=%d released=%d", client.leaseAcquires, client.leaseReleases)
+	if client.scopeRequests != 2 {
+		t.Fatalf("identify scopes requested=%d", client.scopeRequests)
 	}
 }
 
-func TestIdentifyResolverCommitLeaseUsesBoundedContext(t *testing.T) {
+func TestIdentifyResolverCommitScopeUsesBoundedContext(t *testing.T) {
 	target := newTestPeerID(t)
 	now := time.Unix(1_720_000_000, 0)
 	client := &fakeIdentifyFreshSnapshotClient{
@@ -320,8 +321,10 @@ func TestIdentifyResolverCommitLeaseUsesBoundedContext(t *testing.T) {
 			expiresAt:      now.Add(time.Minute),
 		},
 		connectionCurrent: true,
-		blockLease:        true,
+		scopeRequested:    make(chan struct{}, 1),
 	}
+	client.ensureRoundState(client.round)
+	client.roundState.mu.Lock()
 	identify, err := newIdentifyResolverSource(client)
 	if err != nil {
 		t.Fatal(err)
@@ -335,8 +338,24 @@ func TestIdentifyResolverCommitLeaseUsesBoundedContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverDiscoveryUnavailable) {
-		t.Fatalf("bounded identify lease = %v", err)
+	result := make(chan error, 1)
+	go func() {
+		_, err := resolver.resolve(context.Background(), target)
+		result <- err
+	}()
+	<-client.scopeRequested
+	deadline := time.Now().Add(time.Second)
+	for client.scopeConsumed == nil || !client.scopeConsumed.Load() {
+		if time.Now().After(deadline) {
+			client.roundState.mu.Unlock()
+			t.Fatal("identify scope did not enter run")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(40 * time.Millisecond)
+	client.roundState.mu.Unlock()
+	if err := <-result; !errors.Is(err, errPeerResolverDiscoveryUnavailable) {
+		t.Fatalf("bounded identify scope = %v", err)
 	}
 }
 
@@ -371,9 +390,12 @@ type fakeIdentifyFreshSnapshotClient struct {
 	err               error
 	freshCalled       bool
 	connectionCurrent bool
-	blockLease        bool
-	leaseAcquires     int
-	leaseReleases     int
+	roundState        *identifyNetworkRoundState
+	connectionState   *identifyConnectionState
+	scopeErr          error
+	scopeRequests     int
+	scopeRequested    chan struct{}
+	scopeConsumed     *atomic.Bool
 }
 
 func (f *fakeIdentifyFreshSnapshotClient) currentRound() identifyObservationRound {
@@ -391,16 +413,50 @@ func (f *fakeIdentifyFreshSnapshotClient) fresh(context.Context, peer.ID, identi
 	return f.snapshot, f.err
 }
 
-func (f *fakeIdentifyFreshSnapshotClient) acquireCommitLease(ctx context.Context, _ peer.ID, _ string, _ identifyObservationRound) (func(), error) {
-	f.leaseAcquires++
-	if f.blockLease {
-		<-ctx.Done()
-		return nil, ctx.Err()
+func (f *fakeIdentifyFreshSnapshotClient) commitScope(target peer.ID, connectionID string, round identifyObservationRound) (identifyCommitScope, error) {
+	f.scopeRequests++
+	if f.scopeErr != nil {
+		return identifyCommitScope{}, f.scopeErr
 	}
+	f.ensureRoundState(round)
+	if f.connectionState == nil {
+		f.connectionState = &identifyConnectionState{}
+	}
+	current := peerIdentityConnection{target: target, connectionID: connectionID}
 	if !f.connectionCurrent {
-		return nil, errPeerResolverSourceUnavailable
+		current.connectionID += "-replaced"
 	}
-	return func() { f.leaseReleases++ }, nil
+	if err := f.connectionState.replace(current); err != nil {
+		return identifyCommitScope{}, err
+	}
+	scope, err := newIdentifyCommitScope(
+		f.roundState,
+		round,
+		f.connectionState,
+		peerIdentityConnection{target: target, connectionID: connectionID},
+	)
+	if err != nil {
+		return identifyCommitScope{}, err
+	}
+	f.scopeConsumed = scope.consumed
+	if f.scopeRequested != nil {
+		select {
+		case f.scopeRequested <- struct{}{}:
+		default:
+		}
+	}
+	return scope, nil
+}
+
+func (f *fakeIdentifyFreshSnapshotClient) ensureRoundState(round identifyObservationRound) {
+	if f.roundState != nil {
+		return
+	}
+	f.roundState = &identifyNetworkRoundState{}
+	f.roundState.initialize()
+	f.roundState.mu.Lock()
+	f.roundState.round = round
+	f.roundState.mu.Unlock()
 }
 
 type fakeDHTProviderFinder struct {

@@ -210,25 +210,25 @@ func TestPeerResolverKeepsInvalidAuthorityPriorityAtSourceDeadline(t *testing.T)
 	}
 }
 
-func TestPeerResolverRejectsCommitLeaseFromNonIdentifySource(t *testing.T) {
+func TestPeerResolverRejectsIdentifyScopeFromNonIdentifySource(t *testing.T) {
 	target := newTestPeerID(t)
 	now := time.Unix(1_720_000_000, 0)
 	directory := &fakePeerResolverSource{source: peerAddressSourceDirectory}
 	directory.resolveFunc = func(_ context.Context, got peer.ID, _ peerResolverSourceQuery) (ResolvedPeerRecord, error) {
 		return mustDirectoryRecord(t, got, "/ip4/192.0.2.99/tcp/4001", 1, 1, now, now.Add(5*time.Minute)), nil
 	}
-	directory.commitLease = func(context.Context) (func(), error) { return func() {}, nil }
+	directory.identifyScope = mustIdentifyCommitScopeForTest(t, target)
 	store := newFakePeerRecordTombstoneRepository()
 	resolver := mustPeerResolver(t, now, store, directory)
 	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverAuthorityRejected) {
-		t.Fatalf("directory commit lease error = %v", err)
+		t.Fatalf("directory identify scope error = %v", err)
 	}
 	if store.saveCount() != 0 {
 		t.Fatalf("directory with illegal lease persisted %d times", store.saveCount())
 	}
 }
 
-func TestPeerResolverRejectsIdentifyResultWithoutCommitLease(t *testing.T) {
+func TestPeerResolverRejectsIdentifyResultWithoutCommitScope(t *testing.T) {
 	target := newTestPeerID(t)
 	now := time.Unix(1_720_000_000, 0)
 	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify}
@@ -237,31 +237,84 @@ func TestPeerResolverRejectsIdentifyResultWithoutCommitLease(t *testing.T) {
 	}
 	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), identify)
 	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverInvalidDiscovery) {
-		t.Fatalf("identify without commit lease = %v", err)
+		t.Fatalf("identify without commit scope = %v", err)
 	}
 }
 
-func TestPeerResolverReleasesIdentifyLeaseWhenCallerCancelsDuringAcquire(t *testing.T) {
+func TestPeerResolverAcceptsIdentifyOnlyInsideCurrentCommitScope(t *testing.T) {
 	target := newTestPeerID(t)
 	now := time.Unix(1_720_000_000, 0)
 	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify}
 	identify.resolveFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
 		return mustObservedRecord(t, got, got, "/ip4/198.51.100.115/tcp/4001", peerAddressSourceIdentify, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)), nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	released := make(chan struct{}, 1)
-	identify.commitLease = func(context.Context) (func(), error) {
-		cancel()
-		return func() { released <- struct{}{} }, nil
+	identify.identifyScope = mustIdentifyCommitScopeForTest(t, target)
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), identify)
+	result, err := resolver.resolve(context.Background(), target)
+	if err != nil || len(result.dialSet.candidates) != 1 || result.dialSet.candidates[0].source != peerAddressSourceIdentify {
+		t.Fatalf("scoped identify result = %+v, %v", result, err)
+	}
+}
+
+func TestPeerResolverRejectsStaleIdentifyCommitScope(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	var rounds identifyNetworkRoundState
+	round, _ := rounds.start("host-a")
+	connections := &identifyConnectionState{}
+	connection := peerIdentityConnection{target: target, connectionID: "conn-a"}
+	if err := connections.replace(connection); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := newIdentifyCommitScope(&rounds, round, connections, connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transition, _ := rounds.beginTransition(context.Background(), "host-a")
+	if err := rounds.awaitTransition(context.Background(), transition); err != nil {
+		t.Fatal(err)
+	}
+	if err := rounds.finishTransition(transition); err != nil {
+		t.Fatal(err)
+	}
+	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify, identifyScope: &scope}
+	identify.resolveFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		return mustObservedRecord(t, got, got, "/ip4/198.51.100.117/tcp/4001", peerAddressSourceIdentify, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)), nil
 	}
 	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), identify)
-	if _, err := resolver.resolve(ctx, target); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancel during lease acquire = %v", err)
+	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverDiscoveryUnavailable) {
+		t.Fatalf("stale identify scope = %v", err)
 	}
-	select {
-	case <-released:
-	case <-time.After(time.Second):
-		t.Fatal("identify lease was not eventually released")
+}
+
+func TestPeerResolverIdentifyCommitResultWinsCancellationAfterCommitStarts(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	nowCalls := 0
+	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify, identifyScope: mustIdentifyCommitScopeForTest(t, target)}
+	identify.resolveFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		return mustObservedRecord(t, got, got, "/ip4/198.51.100.118/tcp/4001", peerAddressSourceIdentify, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)), nil
+	}
+	resolver, err := newPeerResolver(peerResolverConfig{
+		tombstones: newFakePeerRecordTombstoneRepository(),
+		sources:    []peerResolverSource{identify},
+		now: func() time.Time {
+			nowCalls++
+			// resolveOnce reads time for cache lookup, then again inside accept.
+			if nowCalls == 2 {
+				cancel()
+			}
+			return now
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &peerResolverPeerState{sourceVersions: make(map[peerAddressSource]uint64)}
+	result, err := resolver.resolveOnce(ctx, target, state)
+	if err != nil || len(result.dialSet.candidates) != 1 {
+		t.Fatalf("committed identify result = %+v, %v", result, err)
 	}
 }
 
@@ -807,11 +860,11 @@ func waitForResolverWaiters(t *testing.T, resolver *peerResolver, target peer.ID
 }
 
 type fakePeerResolverSource struct {
-	mu          sync.Mutex
-	source      peerAddressSource
-	calls       int
-	commitLease peerResolverCommitLease
-	resolveFunc func(context.Context, peer.ID, peerResolverSourceQuery) (ResolvedPeerRecord, error)
+	mu            sync.Mutex
+	source        peerAddressSource
+	calls         int
+	identifyScope *identifyCommitScope
+	resolveFunc   func(context.Context, peer.ID, peerResolverSourceQuery) (ResolvedPeerRecord, error)
 }
 
 func (s *fakePeerResolverSource) addressSource() peerAddressSource {
@@ -827,7 +880,26 @@ func (s *fakePeerResolverSource) resolve(ctx context.Context, target peer.ID, qu
 		return peerResolverSourceResult{}, errPeerResolverSourceNotFound
 	}
 	record, err := resolveFunc(ctx, target, query)
-	return peerResolverSourceResult{record: record, commitLease: s.commitLease}, err
+	return peerResolverSourceResult{record: record, identifyScope: s.identifyScope}, err
+}
+
+func mustIdentifyCommitScopeForTest(t *testing.T, target peer.ID) *identifyCommitScope {
+	t.Helper()
+	rounds := &identifyNetworkRoundState{}
+	round, err := rounds.start("host-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connections := &identifyConnectionState{}
+	connection := peerIdentityConnection{target: target, connectionID: "conn-test"}
+	if err := connections.replace(connection); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := newIdentifyCommitScope(rounds, round, connections, connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &scope
 }
 
 func (s *fakePeerResolverSource) callCount() int {
