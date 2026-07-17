@@ -3,11 +3,13 @@ package nasapp
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
 )
 
 func TestPeerResolverUsesDirectoryBeforeFallbackSources(t *testing.T) {
@@ -312,9 +314,274 @@ func TestPeerResolverIdentifyCommitResultWinsCancellationAfterCommitStarts(t *te
 		t.Fatal(err)
 	}
 	state := &peerResolverPeerState{sourceVersions: make(map[peerAddressSource]uint64)}
-	result, err := resolver.resolveOnce(ctx, target, state)
+	result, err := resolver.resolveOnce(ctx, target, state, &peerResolverCall{identifyGeneration: resolver.identifyGeneration})
 	if err != nil || len(result.dialSet.candidates) != 1 {
 		t.Fatalf("committed identify result = %+v, %v", result, err)
+	}
+}
+
+func TestPeerResolverInvalidateIdentifyRemovesCacheAndForcesFreshResolution(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	scopeFactory := newIdentifyScopeFactoryForTest(t, target)
+	allowRecord := true
+	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify}
+	identify.resultFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (peerResolverSourceResult, error) {
+		if !allowRecord {
+			return peerResolverSourceResult{}, errPeerResolverSourceNotFound
+		}
+		return peerResolverSourceResult{
+			record:        mustObservedRecord(t, got, got, "/ip4/198.51.100.119/tcp/4001", peerAddressSourceIdentify, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)),
+			identifyScope: scopeFactory(),
+		}, nil
+	}
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), identify)
+	if result, err := resolver.resolve(context.Background(), target); err != nil || len(result.dialSet.candidates) != 1 {
+		t.Fatalf("initial Identify resolve = %+v, %v", result, err)
+	}
+	allowRecord = false
+	removed, err := resolver.invalidateIdentifyCandidates()
+	if err != nil || removed != 1 {
+		t.Fatalf("invalidate Identify removed=%d err=%v", removed, err)
+	}
+	if _, err := resolver.resolve(context.Background(), target); !errors.Is(err, errPeerResolverPeerNotFound) {
+		t.Fatalf("resolve after invalidation = %v", err)
+	}
+	if identify.callCount() != 2 {
+		t.Fatalf("Identify calls after invalidation = %d", identify.callCount())
+	}
+}
+
+func TestPeerResolverInvalidateDoesNotDetachOrAcceptOldInflightIdentify(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	scopeFactory := newIdentifyScopeFactoryForTest(t, target)
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify}
+	identify.resultFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (peerResolverSourceResult, error) {
+		if identify.callCount() == 1 {
+			close(firstEntered)
+			<-releaseFirst // Deliberately ignore cancellation like an uncooperative adapter.
+			return peerResolverSourceResult{
+				record:        mustObservedRecord(t, got, got, "/ip4/198.51.100.120/tcp/4001", peerAddressSourceIdentify, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)),
+				identifyScope: scopeFactory(),
+			}, nil
+		}
+		return peerResolverSourceResult{}, errPeerResolverSourceNotFound
+	}
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), identify)
+	result := make(chan error, 1)
+	go func() {
+		_, err := resolver.resolve(context.Background(), target)
+		result <- err
+	}()
+	<-firstEntered
+	resolver.mu.Lock()
+	state := resolver.peers[target]
+	resolver.mu.Unlock()
+	state.mu.Lock()
+	oldCall := state.inflight
+	state.mu.Unlock()
+	if oldCall == nil {
+		t.Fatal("missing old inflight call")
+	}
+	if _, err := resolver.invalidateIdentifyCandidates(); err != nil {
+		t.Fatal(err)
+	}
+	state.mu.Lock()
+	stillAttached := state.inflight == oldCall
+	abandoned := oldCall.abandoned
+	state.mu.Unlock()
+	if !stillAttached || !abandoned {
+		t.Fatalf("invalidate detached=%v abandoned=%v", !stillAttached, abandoned)
+	}
+	close(releaseFirst)
+	if err := <-result; !errors.Is(err, errPeerResolverPeerNotFound) {
+		t.Fatalf("old inflight result = %v", err)
+	}
+	if identify.callCount() != 2 {
+		t.Fatalf("Identify calls after old inflight = %d", identify.callCount())
+	}
+	if got := state.records.acceptedDialSet(now); len(got.candidates) != 0 {
+		t.Fatalf("old inflight refilled Identify cache: %+v", got.candidates)
+	}
+}
+
+func TestPeerResolverWaiterRejectsCompletedResultAfterIdentifyInvalidation(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	resolver := &peerResolver{
+		identifyGeneration: 1,
+		peers:              make(map[peer.ID]*peerResolverPeerState),
+	}
+	state := &peerResolverPeerState{
+		initialized:    true,
+		records:        newPeerRecordSet(target),
+		sourceVersions: make(map[peerAddressSource]uint64),
+	}
+	resolver.peers[target] = state
+	call := &peerResolverCall{
+		done:               make(chan struct{}),
+		identifyGeneration: 1,
+		result: peerResolution{
+			dialSet: resolvedDialSet{
+				peerID: target,
+				candidates: []resolvedDialCandidate{{
+					addr:      ma.StringCast("/ip4/198.51.100.121/tcp/4001"),
+					source:    peerAddressSourceIdentify,
+					expiresAt: now.Add(time.Minute),
+				}},
+			},
+		},
+	}
+	close(call.done)
+	if _, err := resolver.invalidateIdentifyCandidates(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, abandoned := waitForPeerResolverCall(context.Background(), resolver, state, call)
+	if !abandoned {
+		t.Fatal("completed pre-invalidation Identify result reached waiter")
+	}
+}
+
+func TestPeerResolverIdentifyGenerationOverflowStaysFailClosed(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	identify := &fakePeerResolverSource{source: peerAddressSourceIdentify}
+	scopeFactory := newIdentifyScopeFactoryForTest(t, target)
+	identify.resultFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (peerResolverSourceResult, error) {
+		return peerResolverSourceResult{
+			record:        mustObservedRecord(t, got, got, "/ip4/198.51.100.122/tcp/4001", peerAddressSourceIdentify, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)),
+			identifyScope: scopeFactory(),
+		}, nil
+	}
+	dht := &fakePeerResolverSource{source: peerAddressSourceDHT}
+	dht.resolveFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		return mustObservedRecord(t, got, got, "/ip4/203.0.113.122/tcp/4001", peerAddressSourceDHT, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)), nil
+	}
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), identify, dht)
+	resolver.mu.Lock()
+	resolver.identifyGeneration = math.MaxUint64
+	resolver.mu.Unlock()
+	if _, err := resolver.invalidateIdentifyCandidates(); !errors.Is(err, errPeerResolverIdentifyGenerationOverflow) {
+		t.Fatalf("overflow invalidation = %v", err)
+	}
+	result, err := resolver.resolve(context.Background(), target)
+	if err != nil || len(result.dialSet.candidates) != 1 || result.dialSet.candidates[0].source != peerAddressSourceDHT {
+		t.Fatalf("poisoned Identify DHT fallback = %+v, %v", result, err)
+	}
+	if _, err := resolver.invalidateIdentifyCandidates(); !errors.Is(err, errPeerResolverIdentifyGenerationOverflow) {
+		t.Fatalf("repeated overflow invalidation = %v", err)
+	}
+	resolver.mu.Lock()
+	gotGeneration := resolver.identifyGeneration
+	poisoned := resolver.identifyPoisoned
+	resolver.mu.Unlock()
+	if gotGeneration != math.MaxUint64 || !poisoned {
+		t.Fatalf("overflow state generation=%d poisoned=%v", gotGeneration, poisoned)
+	}
+	result, err = resolver.resolve(context.Background(), target)
+	if err != nil || !result.cacheHit || result.dialSet.candidates[0].source != peerAddressSourceDHT {
+		t.Fatalf("DHT cache after repeated poison invalidation = %+v, %v", result, err)
+	}
+	if dht.callCount() != 1 {
+		t.Fatalf("repeated poison invalidation restarted DHT: %d", dht.callCount())
+	}
+}
+
+func TestPeerResolverIdentifyInvalidationPreservesDHTCache(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	dht := &fakePeerResolverSource{source: peerAddressSourceDHT}
+	dht.resolveFunc = func(_ context.Context, got peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		return mustObservedRecord(t, got, got, "/ip4/203.0.113.123/tcp/4001", peerAddressSourceDHT, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)), nil
+	}
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), dht)
+	if _, err := resolver.resolve(context.Background(), target); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := resolver.invalidateIdentifyCandidates(); err != nil || removed != 0 {
+		t.Fatalf("DHT-only invalidation removed=%d err=%v", removed, err)
+	}
+	result, err := resolver.resolve(context.Background(), target)
+	if err != nil || !result.cacheHit || len(result.dialSet.candidates) != 1 || result.dialSet.candidates[0].source != peerAddressSourceDHT {
+		t.Fatalf("DHT cache after Identify invalidation = %+v, %v", result, err)
+	}
+	if dht.callCount() != 1 {
+		t.Fatalf("DHT source called again after Identify invalidation: %d", dht.callCount())
+	}
+}
+
+func TestPeerResolverIdentifyGenerationReachesMaxBeforePoison(t *testing.T) {
+	resolver := &peerResolver{
+		identifyGeneration: math.MaxUint64 - 1,
+		peers:              make(map[peer.ID]*peerResolverPeerState),
+	}
+	if _, err := resolver.invalidateIdentifyCandidates(); err != nil {
+		t.Fatalf("advance to max = %v", err)
+	}
+	resolver.mu.Lock()
+	atMax := resolver.identifyGeneration == math.MaxUint64 && !resolver.identifyPoisoned
+	resolver.mu.Unlock()
+	if !atMax {
+		t.Fatal("generation poisoned before exhausting MaxUint64")
+	}
+	if _, err := resolver.invalidateIdentifyCandidates(); !errors.Is(err, errPeerResolverIdentifyGenerationOverflow) {
+		t.Fatalf("poison after max = %v", err)
+	}
+}
+
+func TestPeerResolverRepeatedPoisonInvalidationDoesNotCancelNewDHTInflight(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	dhtEntered := make(chan struct{})
+	releaseDHT := make(chan struct{})
+	dhtContextCanceled := make(chan struct{}, 1)
+	dht := &fakePeerResolverSource{source: peerAddressSourceDHT}
+	dht.resolveFunc = func(ctx context.Context, got peer.ID, query peerResolverSourceQuery) (ResolvedPeerRecord, error) {
+		close(dhtEntered)
+		select {
+		case <-ctx.Done():
+			dhtContextCanceled <- struct{}{}
+			return ResolvedPeerRecord{}, ctx.Err()
+		case <-releaseDHT:
+			return mustObservedRecord(t, got, got, "/ip4/203.0.113.124/tcp/4001", peerAddressSourceDHT, query.observationEpoch, query.sourceVersion, now, now.Add(time.Minute)), nil
+		}
+	}
+	resolver := mustPeerResolver(t, now, newFakePeerRecordTombstoneRepository(), dht)
+	resolver.mu.Lock()
+	resolver.identifyGeneration = math.MaxUint64
+	resolver.mu.Unlock()
+	if _, err := resolver.invalidateIdentifyCandidates(); !errors.Is(err, errPeerResolverIdentifyGenerationOverflow) {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := resolver.resolve(context.Background(), target)
+		result <- err
+	}()
+	<-dhtEntered
+	if _, err := resolver.invalidateIdentifyCandidates(); !errors.Is(err, errPeerResolverIdentifyGenerationOverflow) {
+		t.Fatal(err)
+	}
+	resolver.mu.Lock()
+	state := resolver.peers[target]
+	resolver.mu.Unlock()
+	state.mu.Lock()
+	abandoned := state.inflight == nil || state.inflight.abandoned
+	state.mu.Unlock()
+	if abandoned {
+		t.Fatal("repeated poison invalidation abandoned new DHT call")
+	}
+	select {
+	case <-dhtContextCanceled:
+		t.Fatal("repeated poison invalidation canceled DHT context")
+	default:
+	}
+	close(releaseDHT)
+	if err := <-result; err != nil {
+		t.Fatalf("DHT inflight after repeated poison = %v", err)
 	}
 }
 
@@ -864,6 +1131,7 @@ type fakePeerResolverSource struct {
 	source        peerAddressSource
 	calls         int
 	identifyScope *identifyCommitScope
+	resultFunc    func(context.Context, peer.ID, peerResolverSourceQuery) (peerResolverSourceResult, error)
 	resolveFunc   func(context.Context, peer.ID, peerResolverSourceQuery) (ResolvedPeerRecord, error)
 }
 
@@ -875,12 +1143,37 @@ func (s *fakePeerResolverSource) resolve(ctx context.Context, target peer.ID, qu
 	s.mu.Lock()
 	s.calls++
 	resolveFunc := s.resolveFunc
+	resultFunc := s.resultFunc
 	s.mu.Unlock()
+	if resultFunc != nil {
+		return resultFunc(ctx, target, query)
+	}
 	if resolveFunc == nil {
 		return peerResolverSourceResult{}, errPeerResolverSourceNotFound
 	}
 	record, err := resolveFunc(ctx, target, query)
 	return peerResolverSourceResult{record: record, identifyScope: s.identifyScope}, err
+}
+
+func newIdentifyScopeFactoryForTest(t *testing.T, target peer.ID) func() *identifyCommitScope {
+	t.Helper()
+	rounds := &identifyNetworkRoundState{}
+	round, err := rounds.start("host-identify-cache-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connections := &identifyConnectionState{}
+	connection := peerIdentityConnection{target: target, connectionID: "conn-identify-cache-test"}
+	if err := connections.replace(connection); err != nil {
+		t.Fatal(err)
+	}
+	return func() *identifyCommitScope {
+		scope, err := newIdentifyCommitScope(rounds, round, connections, connection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &scope
+	}
 }
 
 func mustIdentifyCommitScopeForTest(t *testing.T, target peer.ID) *identifyCommitScope {

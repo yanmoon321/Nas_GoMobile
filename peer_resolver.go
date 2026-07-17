@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -13,15 +14,16 @@ import (
 )
 
 var (
-	errPeerResolverSourceNotFound         = errors.New("peer resolver source not found")
-	errPeerResolverSourceUnavailable      = errors.New("peer resolver source unavailable")
-	errPeerResolverSourceInvalid          = errors.New("peer resolver source returned invalid data")
-	errPeerResolverPeerNotFound           = errors.New("peer not found")
-	errPeerResolverDiscoveryUnavailable   = errors.New("peer discovery unavailable")
-	errPeerResolverInvalidDiscovery       = errors.New("invalid peer discovery result")
-	errPeerResolverAuthorityRejected      = errors.New("peer directory authority rejected")
-	errPeerResolverPersistenceUnavailable = errors.New("peer resolver persistence unavailable")
-	errPeerResolverCapacity               = errors.New("peer resolver capacity reached")
+	errPeerResolverSourceNotFound             = errors.New("peer resolver source not found")
+	errPeerResolverSourceUnavailable          = errors.New("peer resolver source unavailable")
+	errPeerResolverSourceInvalid              = errors.New("peer resolver source returned invalid data")
+	errPeerResolverPeerNotFound               = errors.New("peer not found")
+	errPeerResolverDiscoveryUnavailable       = errors.New("peer discovery unavailable")
+	errPeerResolverInvalidDiscovery           = errors.New("invalid peer discovery result")
+	errPeerResolverAuthorityRejected          = errors.New("peer directory authority rejected")
+	errPeerResolverPersistenceUnavailable     = errors.New("peer resolver persistence unavailable")
+	errPeerResolverCapacity                   = errors.New("peer resolver capacity reached")
+	errPeerResolverIdentifyGenerationOverflow = errors.New("peer resolver identify generation overflow")
 )
 
 const (
@@ -83,14 +85,16 @@ type peerResolution struct {
 }
 
 type peerResolver struct {
-	mu               sync.Mutex
-	tombstones       peerRecordTombstoneRepository
-	sources          []peerResolverSource
-	now              func() time.Time
-	maxPeerStates    int
-	peerStateIdleTTL time.Duration
-	sourceTimeout    time.Duration
-	peers            map[peer.ID]*peerResolverPeerState
+	mu                 sync.Mutex
+	tombstones         peerRecordTombstoneRepository
+	sources            []peerResolverSource
+	now                func() time.Time
+	maxPeerStates      int
+	peerStateIdleTTL   time.Duration
+	sourceTimeout      time.Duration
+	peers              map[peer.ID]*peerResolverPeerState
+	identifyGeneration uint64
+	identifyPoisoned   bool
 }
 
 type peerResolverPeerState struct {
@@ -104,12 +108,14 @@ type peerResolverPeerState struct {
 }
 
 type peerResolverCall struct {
-	done      chan struct{}
-	cancel    context.CancelFunc
-	waiters   int
-	abandoned bool
-	result    peerResolution
-	err       error
+	done               chan struct{}
+	cancel             context.CancelFunc
+	waiters            int
+	abandoned          bool
+	result             peerResolution
+	err                error
+	identifyGeneration uint64
+	identifyPoisoned   bool
 }
 
 func newPeerResolver(config peerResolverConfig) (*peerResolver, error) {
@@ -144,13 +150,14 @@ func newPeerResolver(config peerResolverConfig) (*peerResolver, error) {
 		return peerResolverSourcePriority(sources[i].addressSource()) < peerResolverSourcePriority(sources[j].addressSource())
 	})
 	return &peerResolver{
-		tombstones:       config.tombstones,
-		sources:          sources,
-		now:              config.now,
-		maxPeerStates:    config.maxPeerStates,
-		peerStateIdleTTL: config.peerStateIdleTTL,
-		sourceTimeout:    config.sourceTimeout,
-		peers:            make(map[peer.ID]*peerResolverPeerState),
+		tombstones:         config.tombstones,
+		sources:            sources,
+		now:                config.now,
+		maxPeerStates:      config.maxPeerStates,
+		peerStateIdleTTL:   config.peerStateIdleTTL,
+		sourceTimeout:      config.sourceTimeout,
+		peers:              make(map[peer.ID]*peerResolverPeerState),
+		identifyGeneration: 1,
 	}, nil
 }
 
@@ -189,7 +196,7 @@ func (r *peerResolver) resolve(ctx context.Context, target peer.ID) (peerResolut
 		if err != nil {
 			return peerResolution{}, err
 		}
-		result, resolveErr, abandoned := waitForPeerResolverCall(ctx, state, call)
+		result, resolveErr, abandoned := waitForPeerResolverCall(ctx, r, state, call)
 		if abandoned && ctx.Err() == nil {
 			continue
 		}
@@ -224,9 +231,11 @@ func (r *peerResolver) joinOrStartCall(ctx context.Context, target peer.ID, now 
 	}
 	operationContext, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	call := &peerResolverCall{
-		done:    make(chan struct{}),
-		cancel:  cancel,
-		waiters: 1,
+		done:               make(chan struct{}),
+		cancel:             cancel,
+		waiters:            1,
+		identifyGeneration: r.identifyGeneration,
+		identifyPoisoned:   r.identifyPoisoned,
 	}
 	state.inflight = call
 	state.mu.Unlock()
@@ -235,12 +244,16 @@ func (r *peerResolver) joinOrStartCall(ctx context.Context, target peer.ID, now 
 	return state, call, nil
 }
 
-func waitForPeerResolverCall(ctx context.Context, state *peerResolverPeerState, call *peerResolverCall) (peerResolution, error, bool) {
+func waitForPeerResolverCall(ctx context.Context, resolver *peerResolver, state *peerResolverPeerState, call *peerResolverCall) (peerResolution, error, bool) {
 	select {
 	case <-call.done:
+		resolver.mu.Lock()
 		state.mu.Lock()
-		result, err, abandoned := call.result, call.err, call.abandoned
+		result, err := call.result, call.err
+		abandoned := call.abandoned || call.identifyGeneration != resolver.identifyGeneration ||
+			call.identifyPoisoned != resolver.identifyPoisoned
 		state.mu.Unlock()
+		resolver.mu.Unlock()
 		return result, err, abandoned
 	case <-ctx.Done():
 		state.mu.Lock()
@@ -257,7 +270,7 @@ func waitForPeerResolverCall(ctx context.Context, state *peerResolverPeerState, 
 }
 
 func (r *peerResolver) runCall(ctx context.Context, target peer.ID, state *peerResolverPeerState, call *peerResolverCall) {
-	result, err := r.resolveOnce(ctx, target, state)
+	result, err := r.resolveOnce(ctx, target, state, call)
 	state.mu.Lock()
 	call.result = result
 	call.err = err
@@ -269,7 +282,7 @@ func (r *peerResolver) runCall(ctx context.Context, target peer.ID, state *peerR
 	call.cancel()
 }
 
-func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *peerResolverPeerState) (peerResolution, error) {
+func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *peerResolverPeerState, call *peerResolverCall) (peerResolution, error) {
 	if err := r.initializePeerState(state, target); err != nil {
 		return peerResolution{}, joinPeerResolverError(errPeerResolverPersistenceUnavailable, err)
 	}
@@ -359,14 +372,21 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 			if r.sourceTimeout > 0 {
 				scopeContext, cancelScope = context.WithTimeout(ctx, r.sourceTimeout)
 			}
-			commitRan := false
+			acceptRan := false
 			scopeErr := sourceResult.identifyScope.run(scopeContext, func() error {
-				commitRan = true
+				r.mu.Lock()
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				defer r.mu.Unlock()
+				if call == nil || call.abandoned || r.identifyPoisoned || call.identifyGeneration != r.identifyGeneration {
+					return errPeerResolverSourceUnavailable
+				}
+				acceptRan = true
 				decision, acceptErr = state.records.accept(record, r.now())
 				return acceptErr
 			})
 			cancelScope()
-			if !commitRan {
+			if !acceptRan {
 				if err := ctx.Err(); err != nil {
 					return result, err
 				}
@@ -423,6 +443,40 @@ func (r *peerResolver) resolveOnce(ctx context.Context, target peer.ID, state *p
 		return result, errPeerResolverDiscoveryUnavailable
 	}
 	return result, errPeerResolverPeerNotFound
+}
+
+func (r *peerResolver) invalidateIdentifyCandidates() (int, error) {
+	if r == nil {
+		return 0, errResolvedPeerRecordInvalid
+	}
+	var cancels []context.CancelFunc
+	removed := 0
+	r.mu.Lock()
+	var generationErr error
+	if r.identifyPoisoned || r.identifyGeneration == math.MaxUint64 {
+		r.identifyPoisoned = true
+		generationErr = errPeerResolverIdentifyGenerationOverflow
+	} else {
+		r.identifyGeneration++
+	}
+	for _, state := range r.peers {
+		state.mu.Lock()
+		if state.initialized && state.records != nil && state.records.invalidateIdentifyCandidate() {
+			removed++
+		}
+		if call := state.inflight; call != nil && (call.identifyGeneration != r.identifyGeneration || call.identifyPoisoned != r.identifyPoisoned) {
+			call.abandoned = true
+			if call.cancel != nil {
+				cancels = append(cancels, call.cancel)
+			}
+		}
+		state.mu.Unlock()
+	}
+	r.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return removed, generationErr
 }
 
 func classifyIdentifyCommitScopeError(err error) error {
@@ -517,21 +571,31 @@ func (r *peerResolver) evictIdlePeerStatesLocked(now time.Time) {
 }
 
 func (r *peerResolver) initializePeerState(state *peerResolverPeerState, target peer.ID) error {
+	state.mu.Lock()
 	if state.initialized {
+		state.mu.Unlock()
 		return nil
 	}
+	state.mu.Unlock()
 	tombstone, found, err := r.tombstones.load(target)
 	if err != nil {
 		return err
 	}
+	var records *peerRecordSet
 	if found {
-		state.records, err = newPeerRecordSetFromTombstone(target, tombstone)
+		records, err = newPeerRecordSetFromTombstone(target, tombstone)
 		if err != nil {
 			return err
 		}
 	} else {
-		state.records = newPeerRecordSet(target)
+		records = newPeerRecordSet(target)
 	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.initialized {
+		return nil
+	}
+	state.records = records
 	state.initialized = true
 	return nil
 }

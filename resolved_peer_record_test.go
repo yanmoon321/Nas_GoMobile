@@ -190,6 +190,44 @@ func TestPeerRecordSetPreservesSourceAndExpiryInDialOrder(t *testing.T) {
 	}
 }
 
+func TestPeerRecordSetInvalidatesOnlyIdentifyCandidate(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Unix(1_720_000_000, 0)
+	set := newPeerRecordSet(target)
+	directory := mustDirectoryRecord(t, target, "/ip4/192.0.2.40/tcp/4001", 1, 1, now, now.Add(4*time.Minute))
+	if _, err := set.accept(directory, now); err != nil {
+		t.Fatal(err)
+	}
+	epoch := set.observationEpoch()
+	for _, record := range []ResolvedPeerRecord{
+		mustObservedRecord(t, target, target, "/ip4/198.51.100.40/tcp/4001", peerAddressSourceIdentify, epoch, 1, now, now.Add(2*time.Minute)),
+		mustObservedRecord(t, target, target, "/ip4/203.0.113.40/tcp/4001", peerAddressSourceDHT, epoch, 1, now, now.Add(time.Minute)),
+	} {
+		if _, err := set.accept(record, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !set.invalidateIdentifyCandidate() {
+		t.Fatal("existing Identify candidate was not invalidated")
+	}
+	if set.invalidateIdentifyCandidate() {
+		t.Fatal("second invalidation reported a removed candidate")
+	}
+	if got := set.observationEpoch(); got != epoch {
+		t.Fatalf("Identify invalidation advanced observation round: %d -> %d", epoch, got)
+	}
+	dialSet := set.acceptedDialSet(now)
+	want := []peerAddressSource{peerAddressSourceDirectory, peerAddressSourceDHT}
+	if len(dialSet.candidates) != len(want) {
+		t.Fatalf("dial candidates after Identify invalidation = %+v", dialSet.candidates)
+	}
+	for i, source := range want {
+		if dialSet.candidates[i].source != source {
+			t.Fatalf("candidate %d source = %s, want %s", i, dialSet.candidates[i].source, source)
+		}
+	}
+}
+
 func TestPeerRecordSetDoesNotReviveExpiredRecordAfterClockRollback(t *testing.T) {
 	target := newTestPeerID(t)
 	now := time.Unix(1_720_000_000, 0)

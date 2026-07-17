@@ -481,6 +481,16 @@ func (s *peerRecordSet) acceptCandidate(record ResolvedPeerRecord) (peerRecordDe
 	return peerRecordAccepted, nil
 }
 
+func (s *peerRecordSet) invalidateIdentifyCandidate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.candidates[peerAddressSourceIdentify]; !exists {
+		return false
+	}
+	delete(s.candidates, peerAddressSourceIdentify)
+	return true
+}
+
 type resolvedDialCandidate struct {
 	addr      ma.Multiaddr
 	source    peerAddressSource
