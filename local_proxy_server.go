@@ -132,22 +132,21 @@ func (n *MobileNode) StopProxy() (err error) {
 	if server == nil {
 		return nil
 	}
-	return n.stopProxyServer(server, server.Shutdown, server.Close)
+	return n.stopProxyServer(server, server.Shutdown)
 }
 
 func (n *MobileNode) stopProxyServer(
 	server *http.Server,
 	shutdown func(context.Context) error,
-	forceClose func() error,
 ) error {
 	fmt.Println("关闭 HTTP 代理服务器...")
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	if err := shutdown(shutdownCtx); err != nil {
-		fmt.Printf("优雅关闭代理超时，强制关闭: %v\n", err)
-		if closeErr := forceClose(); closeErr != nil {
-			return fmt.Errorf("shutdown proxy: %v; force close proxy: %w", err, closeErr)
-		}
+		// Shutdown already closes listeners. Keep the same server published so a
+		// later Stop can continue waiting for accepted handlers; Server.Close
+		// would terminate streams without waiting for their Registry permits.
+		return fmt.Errorf("proxy handlers did not drain: %w", err)
 	}
 	n.mu.Lock()
 	if n.proxySrv == server {

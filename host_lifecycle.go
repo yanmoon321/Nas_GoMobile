@@ -414,17 +414,28 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 	if runtimeEnabled && bootstrapCandidateCount > 0 && privateDHTRuntime == nil && hostInstanceID != "" {
 		return fmt.Errorf("configured Host has no private DHT runtime")
 	}
+	if runtime != nil && runtime.hostInstanceID != hostInstanceID {
+		return fmt.Errorf("Identify runtime Host identity mismatch")
+	}
 	n.mu.Lock()
 	if n.identifyRuntime != runtime || n.privateDHTRuntime != privateDHTRuntime || n.hostInstanceID != hostInstanceID {
 		n.mu.Unlock()
 		return fmt.Errorf("Host lifecycle changed while beginning Stop")
 	}
 	n.hostStopping = true
+	// Close v1 event attribution at the same linearization point as new
+	// acquire/permit rejection. A DCUtR event observed during drain is only a
+	// diagnostic Host fact and must not revive the stopping main transaction.
+	n.directUpgradeAttributions = nil
+	n.directUpgradeBindings = nil
 	n.mu.Unlock()
+	// Reject new acquires/permits first, then drain HTTP handlers while their
+	// Registry protections are still alive. Closing the Registry first creates
+	// a window where an in-flight target-aware stream loses its protection.
+	if err := n.StopProxy(); err != nil {
+		return fmt.Errorf("关闭 HTTP 代理: %w", err)
+	}
 	if runtime != nil {
-		if runtime.hostInstanceID != hostInstanceID {
-			return fmt.Errorf("Identify runtime Host identity mismatch")
-		}
 		if err := runtime.close(ctx); err != nil {
 			return fmt.Errorf("close Identify runtime: %w", err)
 		}
@@ -454,12 +465,7 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 	n.connectMu.Lock()
 	defer n.connectMu.Unlock()
 
-	// 1. The proxy has an independent lifecycle lock and never waits under n.mu.
-	if err := n.StopProxy(); err != nil {
-		return fmt.Errorf("关闭 HTTP 代理: %w", err)
-	}
-
-	// 2. Release relay and target resources using the detached host snapshot.
+	// Release relay and target resources using the detached host snapshot.
 	if h != nil && relay.ID != "" {
 		logConnectTrace("stop", "正在释放中继连接...")
 		if err := h.Network().ClosePeer(relay.ID); err != nil {
@@ -473,7 +479,7 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 		}
 	}
 
-	// 3. Close the detached host outside n.mu.
+	// Close the detached host outside n.mu.
 	if h != nil {
 		fmt.Println("关闭 libp2p 主机...")
 		if err := h.Close(); err != nil {
@@ -504,6 +510,8 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 	n.activeInfrastructureFingerprint = ""
 	n.activeTargetAttemptID = ""
 	n.activeTargetAttemptPeerID = ""
+	n.directUpgradeAttributions = nil
+	n.directUpgradeBindings = nil
 	n.mu.Unlock()
 
 	fmt.Println("节点已完全停止")

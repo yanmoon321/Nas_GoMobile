@@ -82,6 +82,13 @@ func (n *MobileNode) connectTargetViaRelay(attemptCtx context.Context, h host.Ho
 	if err := n.commitTargetPeerForAttempt(h, targetPeerID, relayAddrs, connectionAttemptID); err != nil {
 		return err
 	}
+	n.mu.Lock()
+	armed := n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) &&
+		n.armDirectUpgradeAttributionLocked(targetPeerID, connectionAttemptID)
+	n.mu.Unlock()
+	if !armed {
+		return context.Canceled
+	}
 
 	targetDialErr := connectTargetWithAddrs(attemptCtx, h, trace, "目标写入后", targetPeerID, relayAddrs, 10*time.Second)
 	if err := n.ensureTargetDialAttemptCurrent(attemptCtx, internalAttemptID, h, targetPeerID, connectionAttemptID); err != nil {

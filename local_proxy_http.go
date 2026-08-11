@@ -2,16 +2,38 @@ package nasapp
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 // handleProxyRequest forwards one local HTTP request over a libp2p stream.
 func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) {
 	requestStart := time.Now()
+	proto, protocolErr := consumeProxyStreamProtocol(r.Header)
+	if protocolErr != nil {
+		http.Error(w, "invalid proxy control headers", http.StatusBadRequest)
+		return
+	}
+	route, routeErr := n.resolveProxyRequestRoute(r.Context(), r.Header, proto)
+	if routeErr != nil {
+		status := http.StatusForbidden
+		if errors.Is(routeErr, errProxyControlMalformed) {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, "proxy request is not authorized", status)
+		return
+	}
+	if route.permit != nil {
+		defer route.permit.close()
+		proto = route.permit.protocol
+	}
 	n.mu.RLock()
 	if n.h == nil {
 		n.mu.RUnlock()
@@ -20,7 +42,16 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 	}
 	h := n.h
 	targetPeer := n.targetPeer
+	nodeCtx := n.ctx
+	hostInstanceID := n.hostInstanceID
 	n.mu.RUnlock()
+	if route.targetAware {
+		if hostInstanceID != route.hostInstanceID {
+			http.Error(w, "proxy request is not authorized", http.StatusForbidden)
+			return
+		}
+		targetPeer = peer.AddrInfo{ID: route.targetPeerID}
+	}
 
 	if targetPeer.ID == "" {
 		n.logConnectionSnapshot("[Proxy] target peer 未设置")
@@ -28,20 +59,28 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	proto := r.Header.Get("stream-protocol")
-	if proto == "" {
-		proto = "/wxb_http"
-	}
-	r.Header.Del("stream-protocol")
-
 	rid := time.Now().UnixNano()
 	traceID := strings.TrimSpace(r.Header.Get("x-upload-trace-id"))
 	fmt.Printf("Proxying request rid=%d trace=%s %s %s to protocol %s\n", rid, traceID, r.Method, r.URL.Path, proto)
 
 	openStart := time.Now()
-	stream, err := n.openStreamWithRecovery(h, targetPeer, proto, rid, r.ContentLength)
+	var stream network.Stream
+	var err error
+	if route.targetAware {
+		if nodeCtx == nil {
+			err = fmt.Errorf("proxy host lifecycle is unavailable")
+		} else {
+			stream, err = openProxyStreamWithContext(nodeCtx, h, targetPeer, proto, r.ContentLength)
+		}
+	} else {
+		stream, err = n.openStreamWithRecovery(h, targetPeer, proto, rid, r.ContentLength)
+	}
 	if err != nil {
-		n.logConnectionSnapshot(fmt.Sprintf("[Proxy] open stream 失败 rid=%d", rid))
+		if route.targetAware {
+			fmt.Printf("[Proxy] target-aware open stream failed rid=%d target=%s purpose=%s err=%v\n", rid, route.targetPeerID, route.purpose, err)
+		} else {
+			n.logConnectionSnapshot(fmt.Sprintf("[Proxy] open stream 失败 rid=%d", rid))
+		}
 		http.Error(w, fmt.Sprintf("failed to open stream: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -63,7 +102,7 @@ func (n *MobileNode) handleProxyRequest(w http.ResponseWriter, r *http.Request) 
 
 	respStart := time.Now()
 	resp, err := http.ReadResponse(bufio.NewReader(stream), r)
-	if err != nil && shouldRecoverProxyResponseHeader(r.Method, r.URL.Path, r.ContentLength, err) {
+	if err != nil && !route.targetAware && shouldRecoverProxyResponseHeader(r.Method, r.URL.Path, r.ContentLength, err) {
 		fmt.Printf("[Proxy] rid=%d 响应头前传输失败，安全请求执行一次受控恢复: %v\n", rid, err)
 		failedConn := stream.Conn()
 		_ = stream.Close()

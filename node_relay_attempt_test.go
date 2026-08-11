@@ -731,6 +731,10 @@ func TestDirectUpgradeBindingCannotConvergeANewerAttempt(t *testing.T) {
 	node.resetTransportContractForNewHostLocked()
 	node.activeTargetAttemptID = "attempt-a"
 	node.activeTargetAttemptPeerID = target.String()
+	if !node.armDirectUpgradeAttributionLocked(target, "attempt-a") {
+		node.mu.Unlock()
+		t.Fatal("armDirectUpgradeAttributionLocked() = false, want current v1 attempt")
+	}
 	binding, ok := node.bindDirectUpgradeLocked(target)
 	if !ok {
 		node.mu.Unlock()
@@ -746,6 +750,42 @@ func TestDirectUpgradeBindingCannotConvergeANewerAttempt(t *testing.T) {
 	}
 	if stillCurrent {
 		t.Fatal("attempt-a direct upgrade remained current after attempt-b started")
+	}
+}
+
+func TestAuxiliarySamePeerHolePunchCannotBindWithoutV1Attribution(t *testing.T) {
+	node := NewMobileNode()
+	defer node.cancel()
+	target := peer.ID("target-peer")
+	node.mu.Lock()
+	node.resetTransportContractForNewHostLocked()
+	node.activeTargetAttemptID = "attempt-main"
+	node.activeTargetAttemptPeerID = target.String()
+	_, bound := node.bindDirectUpgradeLocked(target)
+	node.mu.Unlock()
+	if bound {
+		t.Fatal("PeerID equality alone attributed an auxiliary hole punch to main v1")
+	}
+}
+
+func TestHostStoppingInvalidatesDirectUpgradeBinding(t *testing.T) {
+	node := NewMobileNode()
+	defer node.cancel()
+	target := peer.ID("target-peer")
+	binding := directUpgradeAttemptBinding{
+		hostInstanceID:      "host-a",
+		connectionAttemptID: "attempt-main",
+		targetPeerID:        target.String(),
+	}
+	node.mu.Lock()
+	node.hostInstanceID = binding.hostInstanceID
+	node.activeTargetAttemptID = binding.connectionAttemptID
+	node.activeTargetAttemptPeerID = binding.targetPeerID
+	node.hostStopping = true
+	current := node.isDirectUpgradeBindingCurrentLocked(binding)
+	node.mu.Unlock()
+	if current {
+		t.Fatal("hostStopping accepted a direct-upgrade binding")
 	}
 }
 
@@ -1859,26 +1899,44 @@ func TestStopProxyDoesNotHoldStateLockWhileWaitingForRequestDrain(t *testing.T) 
 	<-requestDone
 }
 
-func TestStopProxyRetainsPublishedServerWhenShutdownAndForceCloseFail(t *testing.T) {
+func TestStopProxyRetainsPublishedServerWhenDrainFailsAndCanResume(t *testing.T) {
 	node := NewMobileNode()
 	server := &http.Server{Handler: http.NotFoundHandler()}
 	node.proxySrv = server
 	node.proxyActualPort = 19888
-
+	shutdownCalls := 0
 	err := node.stopProxyServer(
 		server,
-		func(context.Context) error { return errors.New("injected shutdown failure") },
-		func() error { return errors.New("injected force close failure") },
+		func(context.Context) error {
+			shutdownCalls++
+			if shutdownCalls == 1 {
+				return errors.New("injected drain timeout")
+			}
+			return nil
+		},
 	)
 	if err == nil {
-		t.Fatal("StopProxy() accepted failed graceful and forced close")
+		t.Fatal("StopProxy() accepted incomplete handler drain")
 	}
 	node.mu.RLock()
 	retainedServer := node.proxySrv
 	retainedPort := node.proxyActualPort
 	node.mu.RUnlock()
 	if retainedServer != server || retainedPort != 19888 {
-		t.Fatal("StopProxy() detached a proxy whose listener did not close")
+		t.Fatal("StopProxy() detached a proxy whose handlers did not drain")
+	}
+	if err := node.stopProxyServer(server, func(context.Context) error {
+		shutdownCalls++
+		return nil
+	}); err != nil {
+		t.Fatalf("StopProxy() retry failed: %v", err)
+	}
+	node.mu.RLock()
+	retainedServer = node.proxySrv
+	retainedPort = node.proxyActualPort
+	node.mu.RUnlock()
+	if retainedServer != nil || retainedPort != 0 || shutdownCalls != 2 {
+		t.Fatalf("StopProxy() retry did not converge: server=%v port=%d calls=%d", retainedServer != nil, retainedPort, shutdownCalls)
 	}
 }
 

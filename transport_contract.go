@@ -34,6 +34,7 @@ func (n *MobileNode) resetTransportContractForHostLocked(hostInstanceID string) 
 	n.pathEventSequence.Store(0)
 	n.activeTargetAttemptID = ""
 	n.activeTargetAttemptPeerID = ""
+	n.directUpgradeAttributions = nil
 	n.directUpgradeBindings = nil
 }
 
@@ -80,6 +81,8 @@ func (n *MobileNode) clearActiveTargetAttemptIfCurrentLocked(connectionAttemptID
 	if connectionAttemptID == "" || n.activeTargetAttemptID != connectionAttemptID {
 		return
 	}
+	n.directUpgradeAttributions = nil
+	n.directUpgradeBindings = nil
 	n.activeTargetAttemptID = ""
 	n.activeTargetAttemptPeerID = ""
 }

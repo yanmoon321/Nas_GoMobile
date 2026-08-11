@@ -154,6 +154,31 @@ func (r *identifyHostRuntime) releasePeerConnection(leaseID string) error {
 	return r.registry.release(leaseID)
 }
 
+func (r *identifyHostRuntime) authorizePeerConnectionProxy(
+	ctx context.Context,
+	leaseID string,
+	proxyCapability string,
+	target peer.ID,
+	purpose peerConnectionPurpose,
+	streamProtocol string,
+) (*peerConnectionProxyPermit, error) {
+	finish, err := r.beginOperation(ctx)
+	if err != nil {
+		return nil, errPeerConnectionProxyUnauthorized
+	}
+	defer finish()
+	return r.registry.authorizeProxy(leaseID, proxyCapability, target, purpose, streamProtocol)
+}
+
+func (r *identifyHostRuntime) refreshPeerConnectionProxyCapability(leaseID string) (peerConnectionLease, error) {
+	finish, err := r.beginOperation(context.Background())
+	if err != nil {
+		return peerConnectionLease{}, errPeerConnectionProxyUnauthorized
+	}
+	defer finish()
+	return r.registry.refreshProxyCapability(leaseID)
+}
+
 func (r *identifyHostRuntime) networkChange(
 	ctx context.Context,
 	refresh func(context.Context) error,

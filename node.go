@@ -431,6 +431,7 @@ type MobileNode struct {
 	activeInfrastructureFingerprint string
 	activeTargetAttemptID           string
 	activeTargetAttemptPeerID       string
+	directUpgradeAttributions       map[peer.ID]directUpgradeAttemptBinding
 	directUpgradeBindings           map[peer.ID]directUpgradeAttemptBinding
 	lifecycleStopTimeout            time.Duration
 }
@@ -438,21 +439,39 @@ type MobileNode struct {
 func (n *MobileNode) bindDirectUpgradeLocked(
 	target peer.ID,
 ) (directUpgradeAttemptBinding, bool) {
-	if target == "" || n.hostInstanceID == "" ||
-		n.activeTargetAttemptID == "" ||
-		n.activeTargetAttemptPeerID != target.String() {
-		return directUpgradeAttemptBinding{}, false
+	binding, ok := n.directUpgradeAttributions[target]
+	if ok {
+		delete(n.directUpgradeAttributions, target)
 	}
-	binding := directUpgradeAttemptBinding{
-		hostInstanceID:      n.hostInstanceID,
-		connectionAttemptID: n.activeTargetAttemptID,
-		targetPeerID:        n.activeTargetAttemptPeerID,
+	if !ok || !n.isDirectUpgradeBindingCurrentLocked(binding) {
+		return directUpgradeAttemptBinding{}, false
 	}
 	if n.directUpgradeBindings == nil {
 		n.directUpgradeBindings = make(map[peer.ID]directUpgradeAttemptBinding)
 	}
 	n.directUpgradeBindings[target] = binding
 	return binding, true
+}
+
+// armDirectUpgradeAttributionLocked grants one v1 transaction permission to
+// claim the next DCUtR start for its target. PeerID equality alone is not
+// provenance because Registry leases share the same Host and connections.
+func (n *MobileNode) armDirectUpgradeAttributionLocked(target peer.ID, connectionAttemptID string) bool {
+	if target == "" || connectionAttemptID == "" ||
+		n.hostInstanceID == "" ||
+		n.activeTargetAttemptID != connectionAttemptID ||
+		n.activeTargetAttemptPeerID != target.String() {
+		return false
+	}
+	if n.directUpgradeAttributions == nil {
+		n.directUpgradeAttributions = make(map[peer.ID]directUpgradeAttemptBinding)
+	}
+	n.directUpgradeAttributions[target] = directUpgradeAttemptBinding{
+		hostInstanceID:      n.hostInstanceID,
+		connectionAttemptID: connectionAttemptID,
+		targetPeerID:        target.String(),
+	}
+	return true
 }
 
 func (n *MobileNode) takeDirectUpgradeBindingLocked(
@@ -468,7 +487,8 @@ func (n *MobileNode) takeDirectUpgradeBindingLocked(
 func (n *MobileNode) isDirectUpgradeBindingCurrentLocked(
 	binding directUpgradeAttemptBinding,
 ) bool {
-	return binding.hostInstanceID != "" &&
+	return !n.hostStopping &&
+		binding.hostInstanceID != "" &&
 		binding.hostInstanceID == n.hostInstanceID &&
 		binding.connectionAttemptID != "" &&
 		binding.connectionAttemptID == n.activeTargetAttemptID &&
@@ -535,6 +555,7 @@ func (n *MobileNode) clearDirectPathTraceForPeerLocked(target peer.ID) {
 		n.activeDirectPathRemote = ""
 	}
 	delete(n.directUpgradeBindings, target)
+	delete(n.directUpgradeAttributions, target)
 	if n.lastPathEventTargetID == targetPeerID {
 		n.lastPathEventTargetID = ""
 		n.lastPathEventPrimary = ""

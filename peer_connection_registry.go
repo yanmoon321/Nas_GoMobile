@@ -3,6 +3,7 @@ package nasapp
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"sync"
@@ -13,15 +14,22 @@ import (
 )
 
 var (
-	errPeerConnectionRegistryInvalid  = errors.New("peer connection registry request is invalid")
-	errPeerConnectionRegistryCapacity = errors.New("peer connection registry capacity reached")
-	errPeerConnectionRegistryClosed   = errors.New("peer connection registry is closed")
-	errPeerConnectionReleasePending   = errors.New("peer connection transport release is pending")
+	errPeerConnectionRegistryInvalid   = errors.New("peer connection registry request is invalid")
+	errPeerConnectionRegistryCapacity  = errors.New("peer connection registry capacity reached")
+	errPeerConnectionRegistryClosed    = errors.New("peer connection registry is closed")
+	errPeerConnectionReleasePending    = errors.New("peer connection transport release is pending")
+	errPeerConnectionProxyUnauthorized = errors.New("peer connection proxy capability is unauthorized")
 )
 
 const (
-	defaultPeerConnectionRegistryMaxPeers    = 64
-	defaultPeerConnectionRegistryDialTimeout = 10 * time.Second
+	defaultPeerConnectionRegistryMaxPeers          = 64
+	defaultPeerConnectionRegistryMaxLeases         = 256
+	defaultPeerConnectionRegistryMaxLeasesPerPeer  = 16
+	defaultPeerConnectionRegistryMaxPermits        = 256
+	defaultPeerConnectionRegistryMaxPermitsPerPeer = 32
+	defaultPeerConnectionProxyCapabilityTTL        = 10 * time.Minute
+	defaultPeerConnectionRegistryDialTimeout       = 10 * time.Second
+	peerConnectionCapabilityEncodedLen             = 32
 )
 
 type peerConnectionPurpose string
@@ -39,13 +47,15 @@ type peerConnectionAcquireRequest struct {
 	requestID string
 }
 
-// peerConnectionLease is opaque to callers. leaseID is intentionally unique
-// for each active acquire lifetime and is the only accepted release key.
+// peerConnectionLease is opaque to callers. leaseID is the unique release and
+// refresh key; proxyCapability is independently scoped to request permits.
 type peerConnectionLease struct {
-	leaseID  string
-	target   peer.ID
-	purpose  peerConnectionPurpose
-	issuedAt time.Time
+	leaseID         string
+	proxyCapability string
+	target          peer.ID
+	purpose         peerConnectionPurpose
+	issuedAt        time.Time
+	proxyExpiresAt  time.Time
 }
 
 type peerConnectionResolver interface {
@@ -64,28 +74,39 @@ type peerConnectionTransportLease interface {
 }
 
 type peerConnectionRegistryConfig struct {
-	resolver    peerConnectionResolver
-	dialer      peerConnectionDialer
-	now         func() time.Time
-	maxPeers    int
-	dialTimeout time.Duration
+	resolver           peerConnectionResolver
+	dialer             peerConnectionDialer
+	now                func() time.Time
+	maxPeers           int
+	maxLeases          int
+	maxLeasesPerPeer   int
+	maxPermits         int
+	maxPermitsPerPeer  int
+	proxyCapabilityTTL time.Duration
+	dialTimeout        time.Duration
 }
 
 // peerConnectionRegistry is Host-owned by construction through its dialer.
 // It never owns Host lifecycle and emits no v1 transport/UI events.
 type peerConnectionRegistry struct {
-	resolver    peerConnectionResolver
-	dialer      peerConnectionDialer
-	now         func() time.Time
-	maxPeers    int
-	dialTimeout time.Duration
-	closeGate   chan struct{}
+	resolver           peerConnectionResolver
+	dialer             peerConnectionDialer
+	now                func() time.Time
+	maxPeers           int
+	maxLeases          int
+	maxLeasesPerPeer   int
+	maxPermits         int
+	maxPermitsPerPeer  int
+	proxyCapabilityTTL time.Duration
+	dialTimeout        time.Duration
+	closeGate          chan struct{}
 
 	mu              sync.Mutex
 	closed          bool
 	peers           map[peer.ID]*peerConnectionRegistryPeer
 	leases          map[string]peer.ID
 	pendingReleases map[string]peer.ID
+	inFlightPermits int
 }
 
 type peerConnectionRegistryPeer struct {
@@ -96,6 +117,27 @@ type peerConnectionRegistryPeer struct {
 	pendingReleaseID string
 	leases           map[string]peerConnectionLease
 	requests         map[string]string
+	inFlightPermits  int
+	permitsDrained   chan struct{}
+}
+
+type peerConnectionProxyPermit struct {
+	target   peer.ID
+	purpose  peerConnectionPurpose
+	protocol string
+	once     sync.Once
+	release  func()
+}
+
+func (p *peerConnectionProxyPermit) close() {
+	if p == nil {
+		return
+	}
+	p.once.Do(func() {
+		if p.release != nil {
+			p.release()
+		}
+	})
 }
 
 type peerConnectionRegistryDial struct {
@@ -112,24 +154,46 @@ func newPeerConnectionRegistry(config peerConnectionRegistryConfig) (*peerConnec
 	if config.maxPeers == 0 {
 		config.maxPeers = defaultPeerConnectionRegistryMaxPeers
 	}
+	if config.maxLeases == 0 {
+		config.maxLeases = defaultPeerConnectionRegistryMaxLeases
+	}
+	if config.maxLeasesPerPeer == 0 {
+		config.maxLeasesPerPeer = defaultPeerConnectionRegistryMaxLeasesPerPeer
+	}
+	if config.maxPermits == 0 {
+		config.maxPermits = defaultPeerConnectionRegistryMaxPermits
+	}
+	if config.maxPermitsPerPeer == 0 {
+		config.maxPermitsPerPeer = defaultPeerConnectionRegistryMaxPermitsPerPeer
+	}
+	if config.proxyCapabilityTTL == 0 {
+		config.proxyCapabilityTTL = defaultPeerConnectionProxyCapabilityTTL
+	}
 	if config.dialTimeout == 0 {
 		config.dialTimeout = defaultPeerConnectionRegistryDialTimeout
 	}
-	if config.maxPeers < 1 || config.dialTimeout <= 0 {
+	if config.maxPeers < 1 || config.maxLeases < 1 || config.maxLeasesPerPeer < 1 ||
+		config.maxPermits < 1 || config.maxPermitsPerPeer < 1 ||
+		config.proxyCapabilityTTL <= 0 || config.dialTimeout <= 0 {
 		return nil, errPeerConnectionRegistryInvalid
 	}
 	closeGate := make(chan struct{}, 1)
 	closeGate <- struct{}{}
 	return &peerConnectionRegistry{
-		resolver:        config.resolver,
-		dialer:          config.dialer,
-		now:             config.now,
-		maxPeers:        config.maxPeers,
-		dialTimeout:     config.dialTimeout,
-		closeGate:       closeGate,
-		peers:           make(map[peer.ID]*peerConnectionRegistryPeer),
-		leases:          make(map[string]peer.ID),
-		pendingReleases: make(map[string]peer.ID),
+		resolver:           config.resolver,
+		dialer:             config.dialer,
+		now:                config.now,
+		maxPeers:           config.maxPeers,
+		maxLeases:          config.maxLeases,
+		maxLeasesPerPeer:   config.maxLeasesPerPeer,
+		maxPermits:         config.maxPermits,
+		maxPermitsPerPeer:  config.maxPermitsPerPeer,
+		proxyCapabilityTTL: config.proxyCapabilityTTL,
+		dialTimeout:        config.dialTimeout,
+		closeGate:          closeGate,
+		peers:              make(map[peer.ID]*peerConnectionRegistryPeer),
+		leases:             make(map[string]peer.ID),
+		pendingReleases:    make(map[string]peer.ID),
 	}, nil
 }
 
@@ -240,6 +304,12 @@ func (r *peerConnectionRegistry) release(leaseID string) error {
 			r.mu.Unlock()
 			return nil
 		}
+		if state.inFlightPermits > 0 {
+			drained := state.permitsDrained
+			r.mu.Unlock()
+			<-drained
+			continue
+		}
 		transport := state.transport
 		if transport == nil {
 			delete(r.pendingReleases, leaseID)
@@ -288,6 +358,100 @@ func (r *peerConnectionRegistry) hasLease(leaseID string) bool {
 	defer r.mu.Unlock()
 	_, ok := r.leases[leaseID]
 	return ok
+}
+
+func (r *peerConnectionRegistry) authorizeProxy(
+	leaseID string,
+	proxyCapability string,
+	target peer.ID,
+	purpose peerConnectionPurpose,
+	streamProtocol string,
+) (*peerConnectionProxyPermit, error) {
+	if r == nil || leaseID == "" || proxyCapability == "" || target == "" || !isPeerConnectionPurpose(purpose) {
+		return nil, errPeerConnectionProxyUnauthorized
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.leases[leaseID] != target {
+		return nil, errPeerConnectionProxyUnauthorized
+	}
+	state := r.peers[target]
+	lease, ok := stateLease(state, leaseID)
+	if !ok || lease.target != target || lease.purpose != purpose || !lease.proxyExpiresAt.After(r.now()) ||
+		!isProxyPurposeProtocolAllowed(purpose, streamProtocol) ||
+		len(proxyCapability) != len(lease.proxyCapability) ||
+		subtle.ConstantTimeCompare([]byte(lease.proxyCapability), []byte(proxyCapability)) != 1 {
+		return nil, errPeerConnectionProxyUnauthorized
+	}
+	if r.inFlightPermits >= r.maxPermits || state.inFlightPermits >= r.maxPermitsPerPeer {
+		return nil, errPeerConnectionRegistryCapacity
+	}
+	if state.inFlightPermits == 0 {
+		state.permitsDrained = make(chan struct{})
+	}
+	state.inFlightPermits++
+	r.inFlightPermits++
+	permit := &peerConnectionProxyPermit{
+		target: target, purpose: purpose, protocol: streamProtocol,
+	}
+	permit.release = func() { r.releaseProxyPermit(target, state) }
+	return permit, nil
+}
+
+func (r *peerConnectionRegistry) releaseProxyPermit(target peer.ID, state *peerConnectionRegistryPeer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.peers[target] != state || state.inFlightPermits == 0 {
+		return
+	}
+	state.inFlightPermits--
+	if r.inFlightPermits > 0 {
+		r.inFlightPermits--
+	}
+	if state.inFlightPermits == 0 && state.permitsDrained != nil {
+		close(state.permitsDrained)
+		state.permitsDrained = nil
+	}
+}
+
+func (r *peerConnectionRegistry) refreshProxyCapability(leaseID string) (peerConnectionLease, error) {
+	if r == nil || leaseID == "" {
+		return peerConnectionLease{}, errPeerConnectionProxyUnauthorized
+	}
+	newCapability, err := newPeerConnectionLeaseID()
+	if err != nil {
+		return peerConnectionLease{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	target := r.leases[leaseID]
+	state := r.peers[target]
+	lease, ok := stateLease(state, leaseID)
+	if r.closed || target == "" || !ok {
+		return peerConnectionLease{}, errPeerConnectionProxyUnauthorized
+	}
+	now := r.now()
+	if lease.proxyExpiresAt.After(now) {
+		return lease, nil
+	}
+	for newCapability == lease.leaseID || newCapability == lease.proxyCapability {
+		newCapability, err = newPeerConnectionLeaseID()
+		if err != nil {
+			return peerConnectionLease{}, err
+		}
+	}
+	lease.proxyCapability = newCapability
+	lease.proxyExpiresAt = now.Add(r.proxyCapabilityTTL)
+	state.leases[leaseID] = lease
+	return lease, nil
+}
+
+func stateLease(state *peerConnectionRegistryPeer, leaseID string) (peerConnectionLease, bool) {
+	if state == nil || state.closing != nil || state.pendingReleaseID != "" {
+		return peerConnectionLease{}, false
+	}
+	lease, ok := state.leases[leaseID]
+	return lease, ok
 }
 
 func (r *peerConnectionRegistry) close(ctx context.Context) error {
@@ -364,6 +528,9 @@ func (r *peerConnectionRegistry) nextRegistryCloseStep() (
 		if candidateState.closing != nil {
 			return candidateState.closing, nil, "", nil
 		}
+		if candidateState.inFlightPermits > 0 {
+			return candidateState.permitsDrained, nil, "", nil
+		}
 		if candidateState.transport != nil {
 			candidateState.closing = make(chan struct{})
 			return nil, candidateState.transport, candidateTarget, candidateState
@@ -390,11 +557,28 @@ func (r *peerConnectionRegistry) clearPendingReleasesForTargetLocked(
 }
 
 func (r *peerConnectionRegistry) issueLeaseLocked(target peer.ID, state *peerConnectionRegistryPeer, request peerConnectionAcquireRequest, requestKey string) (peerConnectionLease, error) {
+	if len(r.leases) >= r.maxLeases || len(state.leases) >= r.maxLeasesPerPeer {
+		return peerConnectionLease{}, errPeerConnectionRegistryCapacity
+	}
 	leaseID, err := newPeerConnectionLeaseID()
 	if err != nil {
 		return peerConnectionLease{}, err
 	}
-	lease := peerConnectionLease{leaseID: leaseID, target: target, purpose: request.purpose, issuedAt: r.now().UTC()}
+	proxyCapability, err := newPeerConnectionLeaseID()
+	if err != nil {
+		return peerConnectionLease{}, err
+	}
+	for proxyCapability == leaseID {
+		proxyCapability, err = newPeerConnectionLeaseID()
+		if err != nil {
+			return peerConnectionLease{}, err
+		}
+	}
+	lease := peerConnectionLease{
+		leaseID: leaseID, proxyCapability: proxyCapability,
+		target: target, purpose: request.purpose, issuedAt: r.now(),
+	}
+	lease.proxyExpiresAt = lease.issuedAt.Add(r.proxyCapabilityTTL)
 	state.leases[leaseID] = lease
 	state.requests[requestKey] = leaseID
 	r.leases[leaseID] = target

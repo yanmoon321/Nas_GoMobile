@@ -51,6 +51,10 @@ func (n *MobileNode) startRelayConnectionV1(relayAddr string, nasPeerID string, 
 	}
 
 	hostInstanceID := n.hostInstanceID
+	// A new transaction invalidates attribution capabilities from an older
+	// transaction, including one that targeted a different physical Peer.
+	n.directUpgradeAttributions = nil
+	n.directUpgradeBindings = nil
 	if force {
 		// The new transaction is the network-generation boundary. Invalidate the
 		// old DCUtR observation before publishing attempt B; waiting for the
