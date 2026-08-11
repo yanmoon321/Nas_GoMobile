@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -61,8 +62,24 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	existingHost := n.h
 	existingHostID := n.hostInstanceID
 	existingPort := n.tcpPort
+	existingRuntime := n.identifyRuntime
+	runtimeEnabled := n.peerResolverTombstoneStore != nil
+	existingHostStopping := n.hostStopping
+	nodeUnavailable := n.nodeDisposing || n.nodeDisposed
 	n.mu.RUnlock()
+	if nodeUnavailable {
+		return nil, fmt.Errorf("mobile node is disposing or disposed")
+	}
 	if existingHost != nil && existingHostID != "" {
+		if existingHostStopping {
+			return nil, fmt.Errorf("running Host lifecycle is stopping")
+		}
+		if existingRuntime != nil && (existingRuntime.hostInstanceID != existingHostID || !existingRuntime.isActive()) {
+			return nil, fmt.Errorf("running Host has no active matching Identify runtime")
+		}
+		if runtimeEnabled && existingRuntime == nil {
+			return nil, fmt.Errorf("running Host has no matching Identify runtime")
+		}
 		return &StartHostResult{
 			PeerID:         existingHost.ID().String(),
 			IsNewKey:       false,
@@ -214,10 +231,29 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		_ = resourceManager.Close()
 		return nil, fmt.Errorf("创建主机失败: %v", err)
 	}
+	hostInstanceID := uuid.NewString()
+	var identifyRuntime *identifyHostRuntime
+	if n.peerResolverTombstoneStore != nil {
+		identifyRuntime, err = newIdentifyHostRuntime(identifyHostRuntimeConfig{
+			host:           h,
+			hostInstanceID: hostInstanceID,
+			tombstones:     n.peerResolverTombstoneStore,
+			now:            time.Now,
+			identifyTTL:    defaultHostIdentifyTTL,
+		})
+		if err != nil {
+			hostCancel()
+			_ = h.Close()
+			return nil, fmt.Errorf("创建 Identify 运行时失败: %w", err)
+		}
+	}
 
 	n.mu.Lock()
-	if n.h != nil || n.hostInstanceID != "" {
+	if n.h != nil || n.hostInstanceID != "" || n.identifyRuntime != nil {
 		n.mu.Unlock()
+		if identifyRuntime != nil {
+			_ = identifyRuntime.close(context.Background())
+		}
 		hostCancel()
 		_ = h.Close()
 		return nil, fmt.Errorf("host lifecycle changed while creating a new host")
@@ -229,8 +265,8 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	n.hostLifecycleToken = hostLifecycleToken
 	n.tcpPort = tcpPort
 	n.udpPort = udpPort
-	n.resetTransportContractForNewHostLocked()
-	hostInstanceID := n.hostInstanceID
+	n.identifyRuntime = identifyRuntime
+	n.resetTransportContractForHostLocked(hostInstanceID)
 	n.mu.Unlock()
 	if previousCancel != nil {
 		previousCancel()
@@ -268,27 +304,58 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 
 // Stop stops the node and proxy.
 func (n *MobileNode) Stop() {
+	if err := n.StopWithResult(); err != nil {
+		fmt.Printf("停止节点失败: %v\n", err)
+	}
+}
+
+// StopWithResult exposes lifecycle shutdown failure to platform bridges. A
+// failed call leaves the same Host/runtime published so the bridge can retry.
+func (n *MobileNode) StopWithResult() error {
+	return n.stopWithContext(context.Background())
+}
+
+func (n *MobileNode) stopWithContext(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("stop context is nil")
+	}
 	n.lifecycleMu.Lock()
 	defer n.lifecycleMu.Unlock()
+	return n.stopWithContextLocked(ctx)
+}
+
+func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 
 	fmt.Println("正在停止节点...")
+	n.mu.RLock()
+	runtime := n.identifyRuntime
+	hostInstanceID := n.hostInstanceID
+	runtimeEnabled := n.peerResolverTombstoneStore != nil
+	n.mu.RUnlock()
+	if runtimeEnabled && runtime == nil && hostInstanceID != "" {
+		return fmt.Errorf("configured Host has no Identify runtime")
+	}
+	n.mu.Lock()
+	if n.identifyRuntime != runtime || n.hostInstanceID != hostInstanceID {
+		n.mu.Unlock()
+		return fmt.Errorf("Host lifecycle changed while beginning Stop")
+	}
+	n.hostStopping = true
+	n.mu.Unlock()
+	if runtime != nil {
+		if runtime.hostInstanceID != hostInstanceID {
+			return fmt.Errorf("Identify runtime Host identity mismatch")
+		}
+		if err := runtime.close(ctx); err != nil {
+			return fmt.Errorf("close Identify runtime: %w", err)
+		}
+	}
 
-	// Detach the lifecycle snapshot before waiting for an in-flight connection.
-	// New commands now reject the missing host, while the old transaction is
-	// cancelled through its independent attempt context below.
 	n.mu.Lock()
 	h := n.h
 	target := n.targetPeer
 	relay := n.relayPeer
 	cancel := n.cancel
-	n.h = nil
-	n.targetPeer = peer.AddrInfo{}
-	n.relayPeer = peer.AddrInfo{}
-	n.clearDirectPathTraceLocked()
-	n.hostInstanceID = ""
-	n.hostLifecycleToken = nil
-	n.activeTargetAttemptID = ""
-	n.activeTargetAttemptPeerID = ""
 	n.mu.Unlock()
 
 	// Cancel before waiting for connectMu; otherwise a blocked libp2p dial can
@@ -305,7 +372,7 @@ func (n *MobileNode) Stop() {
 
 	// 1. The proxy has an independent lifecycle lock and never waits under n.mu.
 	if err := n.StopProxy(); err != nil {
-		fmt.Printf("关闭 HTTP 代理时出错: %v\n", err)
+		return fmt.Errorf("关闭 HTTP 代理: %w", err)
 	}
 
 	// 2. Release relay and target resources using the detached host snapshot.
@@ -326,9 +393,71 @@ func (n *MobileNode) Stop() {
 	if h != nil {
 		fmt.Println("关闭 libp2p 主机...")
 		if err := h.Close(); err != nil {
-			fmt.Printf("关闭主机时出错: %v\n", err)
+			return fmt.Errorf("关闭主机: %w", err)
 		}
 	}
 
+	// Publish the stopped state only after every retryable close operation has
+	// completed. Failures above retain the same stopping lifecycle for retry.
+	n.mu.Lock()
+	if n.h != h || n.hostInstanceID != hostInstanceID || n.identifyRuntime != runtime {
+		n.mu.Unlock()
+		return fmt.Errorf("Host lifecycle changed while stopping")
+	}
+	n.h = nil
+	n.targetPeer = peer.AddrInfo{}
+	n.relayPeer = peer.AddrInfo{}
+	n.clearDirectPathTraceLocked()
+	n.hostInstanceID = ""
+	n.hostLifecycleToken = nil
+	n.identifyRuntime = nil
+	n.hostStopping = false
+	n.activeTargetAttemptID = ""
+	n.activeTargetAttemptPeerID = ""
+	n.mu.Unlock()
+
 	fmt.Println("节点已完全停止")
+	return nil
+}
+
+// DisposeWithResult permanently releases a MobileNode after its Host has
+// stopped. Unlike Stop, a disposed node cannot be started again.
+func (n *MobileNode) DisposeWithResult() error {
+	if n == nil {
+		return nil
+	}
+	n.lifecycleMu.Lock()
+	n.mu.Lock()
+	if n.nodeDisposed {
+		done := n.pathEventDone
+		n.mu.Unlock()
+		n.lifecycleMu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return nil
+	}
+	n.nodeDisposing = true
+	n.mu.Unlock()
+
+	if err := n.stopWithContextLocked(context.Background()); err != nil {
+		n.lifecycleMu.Unlock()
+		return err
+	}
+
+	n.mu.Lock()
+	n.nodeDisposed = true
+	n.nodeDisposing = false
+	n.msgHandler = nil
+	cancelDispatcher := n.pathEventCancel
+	dispatcherDone := n.pathEventDone
+	n.mu.Unlock()
+	n.lifecycleMu.Unlock()
+	if cancelDispatcher != nil {
+		cancelDispatcher()
+	}
+	if dispatcherDone != nil {
+		<-dispatcherDone
+	}
+	return nil
 }

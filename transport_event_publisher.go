@@ -169,20 +169,44 @@ func (n *MobileNode) enqueueTransportState(handler MessageHandler, event PathEve
 		// A v1 cancellation or connection outcome must survive temporary Kotlin
 		// backpressure. Callers create these handoffs under n.mu and enqueue only
 		// after releasing the state lock.
-		n.pathEventQueue <- queuedPathEvent{handler: handler, event: event}
+		select {
+		case n.pathEventQueue <- queuedPathEvent{handler: handler, event: event}:
+		case <-n.pathEventStopChannel():
+		}
 		return
 	}
 	select {
 	case n.pathEventQueue <- queuedPathEvent{handler: handler, event: event}:
+	case <-n.pathEventStopChannel():
 	default:
 		directPathLogf("drop queued transport observation status=%s trigger=%s sequence=%d", event.NetworkStatus, event.Trigger, event.EventSequence)
 	}
 }
 
 func (n *MobileNode) runPathEventDispatcher() {
-	for queued := range n.pathEventQueue {
-		n.dispatchTransportState(queued.handler, queued.event)
+	if n.pathEventDone != nil {
+		defer close(n.pathEventDone)
 	}
+	for {
+		select {
+		case <-n.pathEventStopChannel():
+			return
+		default:
+		}
+		select {
+		case <-n.pathEventStopChannel():
+			return
+		case queued := <-n.pathEventQueue:
+			n.dispatchTransportState(queued.handler, queued.event)
+		}
+	}
+}
+
+func (n *MobileNode) pathEventStopChannel() <-chan struct{} {
+	if n == nil || n.pathEventCtx == nil {
+		return nil
+	}
+	return n.pathEventCtx.Done()
 }
 
 func (n *MobileNode) dispatchTransportState(handler MessageHandler, event PathEvent) {

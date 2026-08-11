@@ -124,6 +124,15 @@ func (r *identifyHostRuntime) currentRound() identifyObservationRound {
 	return r.rounds.current()
 }
 
+func (r *identifyHostRuntime) isActive() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.closing && !r.closed
+}
+
 func (r *identifyHostRuntime) close(ctx context.Context) error {
 	if r == nil {
 		return nil

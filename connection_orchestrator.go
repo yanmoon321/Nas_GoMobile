@@ -60,6 +60,11 @@ func (n *MobileNode) doConnectWithAttempt(relayAddr string, nasPeerID string, fo
 	trace := n.nextConnectTraceLocked()
 	h := n.h
 	hostInstanceID := n.hostInstanceID
+	if n.hostStopping {
+		n.mu.Unlock()
+		n.connectMu.Unlock()
+		return false, fmt.Errorf("Host lifecycle is stopping")
+	}
 	initialStatus := "connecting"
 	if force {
 		initialStatus = "reconnecting"

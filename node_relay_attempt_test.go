@@ -1851,6 +1851,29 @@ func TestStopProxyDoesNotHoldStateLockWhileWaitingForRequestDrain(t *testing.T) 
 	<-requestDone
 }
 
+func TestStopProxyRetainsPublishedServerWhenShutdownAndForceCloseFail(t *testing.T) {
+	node := NewMobileNode()
+	server := &http.Server{Handler: http.NotFoundHandler()}
+	node.proxySrv = server
+	node.proxyActualPort = 19888
+
+	err := node.stopProxyServer(
+		server,
+		func(context.Context) error { return errors.New("injected shutdown failure") },
+		func() error { return errors.New("injected force close failure") },
+	)
+	if err == nil {
+		t.Fatal("StopProxy() accepted failed graceful and forced close")
+	}
+	node.mu.RLock()
+	retainedServer := node.proxySrv
+	retainedPort := node.proxyActualPort
+	node.mu.RUnlock()
+	if retainedServer != server || retainedPort != 19888 {
+		t.Fatal("StopProxy() detached a proxy whose listener did not close")
+	}
+}
+
 func TestStartProxyWithEphemeralPortPublishesTheActualBoundPort(t *testing.T) {
 	node := NewMobileNode()
 	if _, err := node.StartHost(nil); err != nil {

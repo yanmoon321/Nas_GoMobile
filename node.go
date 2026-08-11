@@ -349,6 +349,12 @@ type MobileNode struct {
 	// lifecycleMu serializes real host creation and destruction. It keeps a
 	// replacement host from overlapping an old host that is still closing.
 	lifecycleMu sync.Mutex
+	// identifyRuntime is published and detached atomically with h. The store
+	// configuration survives Stop so a later Host lifecycle keeps its authority
+	// watermark without sharing runtime state.
+	identifyRuntime                *identifyHostRuntime
+	peerResolverTombstoneStore     *filePeerRecordTombstoneStore
+	peerResolverTombstoneStorePath string
 
 	// relayAttemptMu owns cancellation metadata independently from the state lock.
 	// Connection I/O runs under connectMu, so cancellation never waits for n.mu.
@@ -366,7 +372,12 @@ type MobileNode struct {
 	msgHandler MessageHandler
 	// pathEventQueue is the existing /path_event bridge's internal dispatcher,
 	// not a second bridge or state store. One worker preserves delivery order.
-	pathEventQueue chan queuedPathEvent
+	pathEventQueue  chan queuedPathEvent
+	pathEventCtx    context.Context
+	pathEventCancel context.CancelFunc
+	pathEventDone   chan struct{}
+	nodeDisposing   bool
+	nodeDisposed    bool
 
 	// 代理实际绑定的端口（可能与请求端口不同，当首选端口被占用时）
 	proxyActualPort int
@@ -405,6 +416,7 @@ type MobileNode struct {
 	pathEventSequence         atomic.Uint64
 	hostInstanceID            string
 	hostLifecycleToken        *hostLifecycleToken
+	hostStopping              bool
 	activeTargetAttemptID     string
 	activeTargetAttemptPeerID string
 	directUpgradeBindings     map[peer.ID]directUpgradeAttemptBinding
@@ -835,12 +847,16 @@ func NewMobileNode() *MobileNode {
 	os.Setenv("GOLOG_LOG_LEVEL", "relay=debug,swarm2=debug,basichost=debug,net/identify=debug,p2p/protocol/identify=debug,p2p/protocol/holepunch=debug,observedaddrs=debug,autonat=debug")
 
 	ctx, cancel := context.WithCancel(context.Background())
+	pathEventCtx, pathEventCancel := context.WithCancel(context.Background())
 	node := &MobileNode{
 		ctx:                ctx,
 		cancel:             cancel,
 		relayReconnectGate: newRelayReconnectGate(relayReconnectCooldown),
 		pathEventEpoch:     pathEventEpochCounter.Add(1),
 		pathEventQueue:     make(chan queuedPathEvent, pathEventQueueCapacity),
+		pathEventCtx:       pathEventCtx,
+		pathEventCancel:    pathEventCancel,
+		pathEventDone:      make(chan struct{}),
 	}
 	go node.runPathEventDispatcher()
 	return node
@@ -879,6 +895,34 @@ func refreshListenAddrsOnlyWith(
 	resolveLANIP func() string,
 	refreshListeners func(host.Host, int, int, string) error,
 ) error {
+	return refreshListenAddrsOnlyWithContext(
+		context.Background(),
+		h,
+		tcpPort,
+		udpPort,
+		trace,
+		beforeLANIP,
+		resolveLANIP,
+		refreshListeners,
+	)
+}
+
+func refreshListenAddrsOnlyWithContext(
+	ctx context.Context,
+	h host.Host,
+	tcpPort int,
+	udpPort int,
+	trace string,
+	beforeLANIP string,
+	resolveLANIP func() string,
+	refreshListeners func(host.Host, int, int, string) error,
+) error {
+	if ctx == nil {
+		return fmt.Errorf("refresh context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	beforeAdvertised := h.Addrs()
 	beforeLocalAdvertised := filterLocalAdvertisedListenerAddrs(beforeAdvertised, tcpPort, udpPort)
 	fmt.Printf("[RefreshListenAddrs] 旧 LAN IP: %s\n", beforeLANIP)
@@ -896,8 +940,14 @@ func refreshListenAddrsOnlyWith(
 	fmt.Printf("[RefreshListenAddrs] 当前监听快照: %s\n", listenerState.DebugString())
 	logLocalAddrDiagnosticsForHost(trace, "before_listener_soft_reset", h, tcpPort, udpPort)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := refreshListeners(h, tcpPort, udpPort, trace); err != nil {
 		return fmt.Errorf("refresh listener baseline: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	logLocalAddrDiagnosticsForHost(trace, "after_listener_soft_reset", h, tcpPort, udpPort)
 
@@ -905,6 +955,9 @@ func refreshListenAddrsOnlyWith(
 	// interface address afterwards so a slow reset cannot publish the IP that
 	// belonged to the network at method entry.
 	localIP := resolveLANIP()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	setCurrentLANIP(localIP)
 	fmt.Printf("[RefreshListenAddrs] anet 完成时内网 IP: %s\n", localIP)
 	fmt.Printf("[RefreshListenAddrs] 新 LAN IP: %s\n", getCurrentLANIP())
@@ -975,16 +1028,60 @@ func (n *MobileNode) refreshListenAddrs(rebindTCP bool) (err error) {
 			err = fmt.Errorf("RefreshListenAddrs panic: %v", r)
 		}
 	}()
+	if !rebindTCP {
+		n.lifecycleMu.Lock()
+		defer n.lifecycleMu.Unlock()
+		return n.refreshListenAddrsSnapshot(context.Background(), false)
+	}
+
+	// Runtime operations own their own close gate. Do not retain lifecycleMu
+	// while running external refresh work: overlapping network changes must be
+	// able to join, and Stop must be able to cancel and drain the coordinator.
 	n.lifecycleMu.Lock()
-	defer n.lifecycleMu.Unlock()
+	n.mu.RLock()
+	runtime := n.identifyRuntime
+	runtimeEnabled := n.peerResolverTombstoneStore != nil
+	hostInstanceID := n.hostInstanceID
+	hostStopping := n.hostStopping
+	n.mu.RUnlock()
+	if hostStopping {
+		n.lifecycleMu.Unlock()
+		return fmt.Errorf("Host lifecycle is stopping")
+	}
+	if runtimeEnabled && (runtime == nil || runtime.hostInstanceID != hostInstanceID) {
+		n.lifecycleMu.Unlock()
+		return fmt.Errorf("identify runtime lifecycle unavailable")
+	}
+	if runtime == nil {
+		defer n.lifecycleMu.Unlock()
+		return n.refreshListenAddrsSnapshot(context.Background(), true)
+	}
+	n.lifecycleMu.Unlock()
+
+	return runtime.networkChange(context.Background(), func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return n.refreshListenAddrsSnapshot(ctx, true)
+	})
+}
+
+func (n *MobileNode) refreshListenAddrsSnapshot(ctx context.Context, rebindTCP bool) error {
+	if ctx == nil {
+		return fmt.Errorf("refresh context is nil")
+	}
 	n.mu.RLock()
 	h := n.h
 	tcpPort := n.tcpPort
 	udpPort := n.udpPort
+	hostStopping := n.hostStopping
 	n.mu.RUnlock()
 
 	if h == nil {
 		return fmt.Errorf("节点未启动")
+	}
+	if hostStopping {
+		return fmt.Errorf("Host lifecycle is stopping")
 	}
 
 	if tcpPort == 0 || udpPort == 0 {
@@ -996,7 +1093,8 @@ func (n *MobileNode) refreshListenAddrs(rebindTCP bool) (err error) {
 	if rebindTCP {
 		refreshListeners = refreshConcreteLANListenersForNetworkChange
 	}
-	if err := refreshListenAddrsOnlyWith(
+	if err := refreshListenAddrsOnlyWithContext(
+		ctx,
 		h,
 		tcpPort,
 		udpPort,

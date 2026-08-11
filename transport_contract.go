@@ -21,7 +21,15 @@ type transportEventContractMetadata struct {
 // resetTransportContractForNewHostLocked creates the identity and ordering
 // boundary for one StartHost lifecycle. The caller must hold n.mu.
 func (n *MobileNode) resetTransportContractForNewHostLocked() {
-	n.hostInstanceID = uuid.NewString()
+	n.resetTransportContractForHostLocked(uuid.NewString())
+}
+
+// resetTransportContractForHostLocked publishes a preallocated identity so
+// Host-owned runtimes and transport events share one atomic lifecycle ID.
+// The caller must hold n.mu.
+func (n *MobileNode) resetTransportContractForHostLocked(hostInstanceID string) {
+	n.hostInstanceID = hostInstanceID
+	n.hostStopping = false
 	n.pathEventEpoch = pathEventEpochCounter.Add(1)
 	n.pathEventSequence.Store(0)
 	n.activeTargetAttemptID = ""

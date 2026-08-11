@@ -126,21 +126,35 @@ func (n *MobileNode) StopProxy() (err error) {
 	n.proxyMu.Lock()
 	defer n.proxyMu.Unlock()
 
-	n.mu.Lock()
+	n.mu.RLock()
 	server := n.proxySrv
-	n.proxySrv = nil
-	n.proxyActualPort = 0
-	n.mu.Unlock()
+	n.mu.RUnlock()
 	if server == nil {
 		return nil
 	}
+	return n.stopProxyServer(server, server.Shutdown, server.Close)
+}
+
+func (n *MobileNode) stopProxyServer(
+	server *http.Server,
+	shutdown func(context.Context) error,
+	forceClose func() error,
+) error {
 	fmt.Println("关闭 HTTP 代理服务器...")
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
+	if err := shutdown(shutdownCtx); err != nil {
 		fmt.Printf("优雅关闭代理超时，强制关闭: %v\n", err)
-		_ = server.Close()
+		if closeErr := forceClose(); closeErr != nil {
+			return fmt.Errorf("shutdown proxy: %v; force close proxy: %w", err, closeErr)
+		}
 	}
+	n.mu.Lock()
+	if n.proxySrv == server {
+		n.proxySrv = nil
+		n.proxyActualPort = 0
+	}
+	n.mu.Unlock()
 	fmt.Println("HTTP 代理已停止")
 	return nil
 }
