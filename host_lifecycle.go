@@ -21,11 +21,15 @@ import (
 
 // StartHostResult is the gomobile-compatible host startup result.
 type StartHostResult struct {
-	PeerID         string
-	PrivKeyBytes   []byte
-	IsNewKey       bool
-	P2pPort        int
-	HostInstanceID string
+	PeerID                   string
+	PrivKeyBytes             []byte
+	IsNewKey                 bool
+	P2pPort                  int
+	HostInstanceID           string
+	InfrastructureMode       string
+	RelayCandidateCount      int
+	BootstrapCandidateCount  int
+	DesiredRelayReservations int
 }
 
 // StartHost starts only the libp2p host and does not connect a target.
@@ -70,6 +74,14 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	if nodeUnavailable {
 		return nil, fmt.Errorf("mobile node is disposing or disposed")
 	}
+	infrastructure, explicitInfrastructure, err := n.peerInfrastructureSnapshotLocked()
+	if err != nil {
+		return nil, fmt.Errorf("加载 Peer 基础设施配置失败: %w", err)
+	}
+	infrastructureMode := "legacy_fallback"
+	if explicitInfrastructure {
+		infrastructureMode = "explicit_pool"
+	}
 	if existingHost != nil && existingHostID != "" {
 		if existingHostStopping {
 			return nil, fmt.Errorf("running Host lifecycle is stopping")
@@ -81,10 +93,14 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 			return nil, fmt.Errorf("running Host has no matching Identify runtime")
 		}
 		return &StartHostResult{
-			PeerID:         existingHost.ID().String(),
-			IsNewKey:       false,
-			P2pPort:        existingPort,
-			HostInstanceID: existingHostID,
+			PeerID:                   existingHost.ID().String(),
+			IsNewKey:                 false,
+			P2pPort:                  existingPort,
+			HostInstanceID:           existingHostID,
+			InfrastructureMode:       infrastructureMode,
+			RelayCandidateCount:      len(infrastructure.relayPool),
+			BootstrapCandidateCount:  len(infrastructure.bootstrapPool),
+			DesiredRelayReservations: infrastructure.desiredRelayReservations,
 		}, nil
 	}
 
@@ -116,10 +132,8 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		fmt.Println("生成新私钥，Flutter 需要保存")
 	}
 
-	infrastructure, err := defaultPeerInfrastructureConfig()
-	if err != nil {
-		return nil, fmt.Errorf("加载 Peer 基础设施配置失败: %w", err)
-	}
+	fmt.Printf("[StartHost] Peer 基础设施: mode=%s relayCandidates=%d bootstrapCandidates=%d desiredReservations=%d\n",
+		infrastructureMode, len(infrastructure.relayPool), len(infrastructure.bootstrapPool), infrastructure.desiredRelayReservations)
 	resourceManager, err := newMobileResourceManager(infrastructure.relayPool)
 	if err != nil {
 		return nil, fmt.Errorf("创建移动端资源管理器失败: %w", err)
@@ -149,6 +163,10 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		libp2p.EnableAutoRelayWithStaticRelays(
 			infrastructure.relayPool,
 			autorelay.WithNumRelays(infrastructure.desiredRelayReservations),
+			// Static candidates are already trusted configuration. Waiting for
+			// every candidate would delay relay availability for three minutes
+			// whenever one configured relay is down during cold start.
+			autorelay.WithMinCandidates(1),
 		),
 		libp2p.EnableHolePunching(
 			holepunch.WithTracer(&mobileHolePunchTracer{node: n, hostLifecycleToken: hostLifecycleToken}),
@@ -266,6 +284,7 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	n.tcpPort = tcpPort
 	n.udpPort = udpPort
 	n.identifyRuntime = identifyRuntime
+	n.hostLifecycleEverStarted = true
 	n.resetTransportContractForHostLocked(hostInstanceID)
 	n.mu.Unlock()
 	if previousCancel != nil {
@@ -294,11 +313,15 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	n.registerStreamHandlers(h)
 
 	return &StartHostResult{
-		PeerID:         h.ID().String(),
-		PrivKeyBytes:   newPrivKeyBytes,
-		IsNewKey:       isNewKey,
-		P2pPort:        p2pPort,
-		HostInstanceID: hostInstanceID,
+		PeerID:                   h.ID().String(),
+		PrivKeyBytes:             newPrivKeyBytes,
+		IsNewKey:                 isNewKey,
+		P2pPort:                  p2pPort,
+		HostInstanceID:           hostInstanceID,
+		InfrastructureMode:       infrastructureMode,
+		RelayCandidateCount:      len(infrastructure.relayPool),
+		BootstrapCandidateCount:  len(infrastructure.bootstrapPool),
+		DesiredRelayReservations: infrastructure.desiredRelayReservations,
 	}, nil
 }
 

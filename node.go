@@ -355,6 +355,12 @@ type MobileNode struct {
 	identifyRuntime                *identifyHostRuntime
 	peerResolverTombstoneStore     *filePeerRecordTombstoneStore
 	peerResolverTombstoneStorePath string
+	// peerInfrastructure is immutable after its first accepted configuration
+	// and survives Stop so a new Host lifecycle cannot silently fall back to a
+	// different relay set.
+	peerInfrastructure           peerInfrastructureConfig
+	peerInfrastructureConfigured bool
+	hostLifecycleEverStarted     bool
 
 	// relayAttemptMu owns cancellation metadata independently from the state lock.
 	// Connection I/O runs under connectMu, so cancellation never waits for n.mu.

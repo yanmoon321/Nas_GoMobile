@@ -2,16 +2,215 @@ package nasapp
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 )
+
+func TestConfigurePeerInfrastructureAcceptsBoundedCompleteAddresses(t *testing.T) {
+	node := &MobileNode{}
+	relayA := newTestPeerID(t)
+	relayB := newTestPeerID(t)
+	bootstrap := newTestPeerID(t)
+
+	err := node.ConfigurePeerInfrastructure(
+		peerAddressJSON(t,
+			"/ip4/192.0.2.1/tcp/31003/p2p/"+relayA.String(),
+			"/ip4/192.0.2.1/udp/31003/quic-v1/p2p/"+relayA.String(),
+			"/ip4/192.0.2.2/tcp/31003/p2p/"+relayB.String(),
+		),
+		peerAddressJSON(t, "/ip4/198.51.100.1/tcp/4001/p2p/"+bootstrap.String()),
+		2,
+	)
+	if err != nil {
+		t.Fatalf("ConfigurePeerInfrastructure() error = %v", err)
+	}
+
+	config, explicit, err := node.peerInfrastructureSnapshot()
+	if err != nil {
+		t.Fatalf("peerInfrastructureSnapshot() error = %v", err)
+	}
+	if !explicit {
+		t.Fatal("configured infrastructure reported legacy fallback")
+	}
+	if len(config.relayPool) != 2 || len(config.relayPool[0].Addrs) != 2 {
+		t.Fatalf("relay pool = %+v, want two peers with relay-a addresses merged", config.relayPool)
+	}
+	if len(config.bootstrapPool) != 1 || config.bootstrapPool[0].ID != bootstrap {
+		t.Fatalf("bootstrap pool = %+v, want %s", config.bootstrapPool, bootstrap)
+	}
+	if config.desiredRelayReservations != 2 {
+		t.Fatalf("desired reservations = %d, want 2", config.desiredRelayReservations)
+	}
+}
+
+func TestConfigurePeerInfrastructureRejectsInvalidBoundaryInput(t *testing.T) {
+	relay := newTestPeerID(t)
+	validRelay := peerAddressJSON(t, "/ip4/192.0.2.1/tcp/31003/p2p/"+relay.String())
+
+	tests := []struct {
+		name       string
+		relays     string
+		bootstraps string
+		desired    int64
+	}{
+		{name: "relay payload is not an array", relays: `null`, bootstraps: `[]`, desired: 1},
+		{name: "bootstrap payload is not an array", relays: validRelay, bootstraps: `{}`, desired: 1},
+		{name: "transport address lacks peer identity", relays: `["/ip4/192.0.2.1/tcp/31003"]`, bootstraps: `[]`, desired: 1},
+		{name: "invalid multiaddr", relays: `["not-a-multiaddr"]`, bootstraps: `[]`, desired: 1},
+		{name: "empty relay pool", relays: `[]`, bootstraps: `[]`, desired: 1},
+		{name: "zero desired reservations", relays: validRelay, bootstraps: `[]`, desired: 0},
+		{name: "too many desired reservations", relays: validRelay, bootstraps: `[]`, desired: 3},
+		{name: "desired exceeds distinct relays", relays: validRelay, bootstraps: `[]`, desired: 2},
+		{name: "payload too large", relays: `[` + strings.Repeat(" ", maxPeerInfrastructureJSONBytes) + `]`, bootstraps: `[]`, desired: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := &MobileNode{}
+			if err := node.ConfigurePeerInfrastructure(tt.relays, tt.bootstraps, tt.desired); err == nil {
+				t.Fatal("ConfigurePeerInfrastructure() succeeded, want rejection")
+			}
+		})
+	}
+}
+
+func TestConfigurePeerInfrastructureRejectsEntryAndPeerCountOverflow(t *testing.T) {
+	relay := newTestPeerID(t)
+	tooManyEntries := make([]string, maxPeerInfrastructureAddressEntries+1)
+	for i := range tooManyEntries {
+		tooManyEntries[i] = "/ip4/192.0.2.1/tcp/31003/p2p/" + relay.String()
+	}
+
+	tooManyPeers := make([]string, maxPeerInfrastructureDistinctPeers+1)
+	for i := range tooManyPeers {
+		tooManyPeers[i] = "/ip4/192.0.2.1/tcp/31003/p2p/" + newTestPeerID(t).String()
+	}
+
+	for name, relays := range map[string][]string{
+		"entries": tooManyEntries,
+		"peers":   tooManyPeers,
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload, err := json.Marshal(relays)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (&MobileNode{}).ConfigurePeerInfrastructure(string(payload), `[]`, 1); err == nil {
+				t.Fatal("ConfigurePeerInfrastructure() accepted an oversized pool")
+			}
+		})
+	}
+}
+
+func TestConfigurePeerInfrastructureIsIdempotentOnlyBeforeHostLifecycle(t *testing.T) {
+	node := &MobileNode{}
+	relayA := newTestPeerID(t)
+	relayB := newTestPeerID(t)
+	first := peerAddressJSON(t,
+		"/ip4/192.0.2.1/tcp/31003/p2p/"+relayA.String(),
+		"/ip4/192.0.2.2/tcp/31003/p2p/"+relayB.String(),
+	)
+	reordered := peerAddressJSON(t,
+		"/ip4/192.0.2.2/tcp/31003/p2p/"+relayB.String(),
+		"/ip4/192.0.2.1/tcp/31003/p2p/"+relayA.String(),
+	)
+
+	if err := node.ConfigurePeerInfrastructure(first, `[]`, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.ConfigurePeerInfrastructure(reordered, `[]`, 2); err != nil {
+		t.Fatalf("equivalent reordered configuration was not idempotent: %v", err)
+	}
+	if err := node.ConfigurePeerInfrastructure(first, `[]`, 1); err == nil {
+		t.Fatal("different desired reservation count replaced accepted configuration")
+	}
+
+	node.mu.Lock()
+	node.hostInstanceID = "published-host"
+	node.mu.Unlock()
+	if err := node.ConfigurePeerInfrastructure(first, `[]`, 2); err == nil {
+		t.Fatal("configuration replay after Host publication succeeded")
+	}
+}
+
+func TestConfigurePeerInfrastructureRejectsDisposedNode(t *testing.T) {
+	relay := newTestPeerID(t)
+	node := &MobileNode{nodeDisposed: true}
+	if err := node.ConfigurePeerInfrastructure(
+		peerAddressJSON(t, "/ip4/192.0.2.1/tcp/31003/p2p/"+relay.String()),
+		`[]`,
+		1,
+	); err == nil {
+		t.Fatal("disposed MobileNode accepted infrastructure configuration")
+	}
+}
+
+func TestConfigurePeerInfrastructureRejectsAfterEarlierHostLifecycle(t *testing.T) {
+	relay := newTestPeerID(t)
+	node := &MobileNode{hostLifecycleEverStarted: true}
+	if err := node.ConfigurePeerInfrastructure(
+		peerAddressJSON(t, "/ip4/192.0.2.1/tcp/31003/p2p/"+relay.String()),
+		`[]`,
+		1,
+	); err == nil {
+		t.Fatal("MobileNode accepted infrastructure after an earlier Host lifecycle")
+	}
+}
+
+func TestPeerInfrastructureSnapshotReportsLegacyFallbackWhenUnconfigured(t *testing.T) {
+	config, explicit, err := (&MobileNode{}).peerInfrastructureSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicit {
+		t.Fatal("unconfigured MobileNode reported explicit infrastructure")
+	}
+	if len(config.relayPool) != 1 || config.desiredRelayReservations != 1 {
+		t.Fatalf("legacy fallback snapshot = %+v", config)
+	}
+}
+
+func TestPeerInfrastructureSnapshotIsImmutableAndSurvivesStopBoundary(t *testing.T) {
+	node := &MobileNode{}
+	relay := newTestPeerID(t)
+	payload := peerAddressJSON(t, "/ip4/192.0.2.1/tcp/31003/p2p/"+relay.String())
+	if err := node.ConfigurePeerInfrastructure(payload, `[]`, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	first, explicit, err := node.peerInfrastructureSnapshot()
+	if err != nil || !explicit {
+		t.Fatalf("first snapshot = %+v, %v, %v", first, explicit, err)
+	}
+	first.relayPool[0].Addrs[0] = ma.StringCast("/ip4/203.0.113.9/tcp/1")
+
+	second, explicit, err := node.peerInfrastructureSnapshot()
+	if err != nil || !explicit {
+		t.Fatalf("second snapshot = %+v, %v, %v", second, explicit, err)
+	}
+	if got := second.relayPool[0].Addrs[0].String(); got != "/ip4/192.0.2.1/tcp/31003" {
+		t.Fatalf("stored infrastructure mutated through snapshot: %s", got)
+	}
+
+	// Stop does not own infrastructure configuration. A later Host lifecycle
+	// must consume the same immutable pool rather than reverting to fallback.
+	node.mu.Lock()
+	node.hostInstanceID = ""
+	node.mu.Unlock()
+	third, explicit, err := node.peerInfrastructureSnapshot()
+	if err != nil || !explicit || !peerInfrastructureConfigEqual(second, third) {
+		t.Fatalf("configuration did not survive lifecycle boundary: %+v, %v, %v", third, explicit, err)
+	}
+}
 
 func TestNewPeerInfrastructureConfigNormalizesIndependentPools(t *testing.T) {
 	relayA := newTestPeerID(t)
@@ -141,24 +340,36 @@ func TestStartHostPassesDesiredReservationCountAfterStaticRelayPool(t *testing.T
 		t.Fatal(err)
 	}
 
-	found := false
+	foundDesired := false
+	foundMinCandidate := false
 	ast.Inspect(file, func(node ast.Node) bool {
 		call, ok := node.(*ast.CallExpr)
-		if !ok || selectorName(call.Fun) != "EnableAutoRelayWithStaticRelays" || len(call.Args) != 2 {
+		if !ok || selectorName(call.Fun) != "EnableAutoRelayWithStaticRelays" || len(call.Args) < 2 {
 			return true
 		}
 		if selectorName(call.Args[0]) != "relayPool" {
 			return true
 		}
-		desired, ok := call.Args[1].(*ast.CallExpr)
-		if !ok || selectorName(desired.Fun) != "WithNumRelays" || len(desired.Args) != 1 {
-			return true
+		for _, option := range call.Args[1:] {
+			optionCall, ok := option.(*ast.CallExpr)
+			if !ok || len(optionCall.Args) != 1 {
+				continue
+			}
+			switch selectorName(optionCall.Fun) {
+			case "WithNumRelays":
+				foundDesired = selectorName(optionCall.Args[0]) == "desiredRelayReservations"
+			case "WithMinCandidates":
+				literal, ok := optionCall.Args[0].(*ast.BasicLit)
+				foundMinCandidate = ok && literal.Value == "1"
+			}
 		}
-		found = selectorName(desired.Args[0]) == "desiredRelayReservations"
-		return !found
+		return false
 	})
-	if !found {
+	if !foundDesired {
 		t.Fatal("StartHost must pass WithNumRelays(desiredRelayReservations) after the static relay pool")
+	}
+	if !foundMinCandidate {
+		t.Fatal("StartHost must not wait for every static relay before establishing the first reservation")
 	}
 }
 
@@ -168,6 +379,15 @@ func selectorName(expression ast.Expr) string {
 		return ""
 	}
 	return selector.Sel.Name
+}
+
+func peerAddressJSON(t *testing.T, addresses ...string) string {
+	t.Helper()
+	payload, err := json.Marshal(addresses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(payload)
 }
 
 func newTestPeerID(t *testing.T) peer.ID {
