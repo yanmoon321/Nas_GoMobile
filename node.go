@@ -401,31 +401,36 @@ type MobileNode struct {
 
 	// 直连路径诊断状态。
 	// 用于区分当前公网直连是由 DCUtR 打洞建立，还是直接公网拨号建立。
-	lastHolePunchPeerID       string
-	lastHolePunchSuccess      bool
-	lastHolePunchAtUnix       int64
-	lastDirectDialPeerID      string
-	lastDirectDialSuccess     bool
-	lastDirectDialAtUnix      int64
-	activeDirectPathPeerID    string
-	activeDirectPathSource    string
-	activeDirectPathRemote    string
-	lastPathEventTargetID     string
-	lastPathEventPrimary      string
-	lastPathEventRemote       string
-	lastPathEventStatus       string
-	lastPathEventIssue        string
-	lastPathEventDetail       string
-	lastPathEventTrigger      string
-	lastPathEventAtUnix       int64
-	pathEventEpoch            uint64
-	pathEventSequence         atomic.Uint64
-	hostInstanceID            string
-	hostLifecycleToken        *hostLifecycleToken
-	hostStopping              bool
-	activeTargetAttemptID     string
-	activeTargetAttemptPeerID string
-	directUpgradeBindings     map[peer.ID]directUpgradeAttemptBinding
+	lastHolePunchPeerID             string
+	lastHolePunchSuccess            bool
+	lastHolePunchAtUnix             int64
+	lastDirectDialPeerID            string
+	lastDirectDialSuccess           bool
+	lastDirectDialAtUnix            int64
+	activeDirectPathPeerID          string
+	activeDirectPathSource          string
+	activeDirectPathRemote          string
+	lastPathEventTargetID           string
+	lastPathEventPrimary            string
+	lastPathEventRemote             string
+	lastPathEventStatus             string
+	lastPathEventIssue              string
+	lastPathEventDetail             string
+	lastPathEventTrigger            string
+	lastPathEventAtUnix             int64
+	pathEventEpoch                  uint64
+	pathEventSequence               atomic.Uint64
+	hostInstanceID                  string
+	hostLifecycleToken              *hostLifecycleToken
+	hostStopping                    bool
+	activeInfrastructureMode        string
+	activeRelayCandidateCount       int
+	activeBootstrapCandidateCount   int
+	activeDesiredRelayReservations  int
+	activeInfrastructureFingerprint string
+	activeTargetAttemptID           string
+	activeTargetAttemptPeerID       string
+	directUpgradeBindings           map[peer.ID]directUpgradeAttemptBinding
 }
 
 func (n *MobileNode) bindDirectUpgradeLocked(

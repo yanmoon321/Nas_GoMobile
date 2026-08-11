@@ -52,6 +52,52 @@ func TestConfigurePeerInfrastructureAcceptsBoundedCompleteAddresses(t *testing.T
 	}
 }
 
+func TestPeerInfrastructureFingerprintIsOrderIndependentAndContentSensitive(t *testing.T) {
+	relayA := newTestPeerID(t)
+	relayB := newTestPeerID(t)
+	first, err := newPeerInfrastructureConfig(
+		[]peer.AddrInfo{
+			{ID: relayA, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/192.0.2.1/tcp/31003")}},
+			{ID: relayB, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/192.0.2.2/tcp/31003")}},
+		}, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.desiredRelayReservations = 1
+	second, err := newPeerInfrastructureConfig(
+		[]peer.AddrInfo{
+			{ID: relayB, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/192.0.2.2/tcp/31003")}},
+			{ID: relayA, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/192.0.2.1/tcp/31003")}},
+		}, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.desiredRelayReservations = 1
+	changed := clonePeerInfrastructureConfig(second)
+	changed.relayPool[0].Addrs = []ma.Multiaddr{ma.StringCast("/ip4/192.0.2.9/tcp/31003")}
+
+	firstFingerprint, err := peerInfrastructureFingerprint(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondFingerprint, err := peerInfrastructureFingerprint(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedFingerprint, err := peerInfrastructureFingerprint(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstFingerprint != secondFingerprint {
+		t.Fatalf("equivalent pools have different fingerprints: %s != %s", firstFingerprint, secondFingerprint)
+	}
+	if firstFingerprint == changedFingerprint {
+		t.Fatal("different relay addresses have the same fingerprint")
+	}
+}
+
 func TestConfigurePeerInfrastructureRejectsInvalidBoundaryInput(t *testing.T) {
 	relay := newTestPeerID(t)
 	validRelay := peerAddressJSON(t, "/ip4/192.0.2.1/tcp/31003/p2p/"+relay.String())

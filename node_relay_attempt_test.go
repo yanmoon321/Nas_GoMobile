@@ -480,6 +480,14 @@ func TestTransportCapabilitiesV1ReportsOnlyTheRunningHost(t *testing.T) {
 	if capabilities.HostInstanceID != started.HostInstanceID || capabilities.PeerID != started.PeerID {
 		t.Fatalf("capabilities = %+v, want active StartHost result %+v", capabilities, started)
 	}
+	if capabilities.InfrastructureMode != "legacy_fallback" || capabilities.RelayCandidateCount != 1 ||
+		capabilities.BootstrapCandidateCount != 0 || capabilities.DesiredRelayReservations != 1 {
+		t.Fatalf("capabilities infrastructure = %+v, want legacy fallback diagnostics", capabilities)
+	}
+	if capabilities.InfrastructureFingerprint == "" ||
+		capabilities.InfrastructureFingerprint != started.InfrastructureFingerprint {
+		t.Fatalf("capabilities fingerprint = %q, startup = %q", capabilities.InfrastructureFingerprint, started.InfrastructureFingerprint)
+	}
 	if capabilities.ActiveConnectionAttemptID != "" || capabilities.ActiveTargetPeerID != "" {
 		t.Fatalf("capabilities without transaction = %+v, want empty transaction identity", capabilities)
 	}

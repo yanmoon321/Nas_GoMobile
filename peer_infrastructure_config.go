@@ -1,8 +1,10 @@
 package nasapp
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -248,6 +250,36 @@ func peerInfrastructureConfigEqual(a, b peerInfrastructureConfig) bool {
 		return false
 	}
 	return peerPoolsEqual(a.relayPool, b.relayPool) && peerPoolsEqual(a.bootstrapPool, b.bootstrapPool)
+}
+
+func peerInfrastructureFingerprint(config peerInfrastructureConfig) (string, error) {
+	canonicalPool := func(role string, pool []peer.AddrInfo) ([]string, error) {
+		addresses := make([]string, 0)
+		for _, info := range pool {
+			p2pAddrs, err := peer.AddrInfoToP2pAddrs(&info)
+			if err != nil {
+				return nil, fmt.Errorf("encode %s peer %s: %w", role, info.ID, err)
+			}
+			for _, addr := range p2pAddrs {
+				addresses = append(addresses, addr.String())
+			}
+		}
+		sort.Strings(addresses)
+		return addresses, nil
+	}
+	relays, err := canonicalPool("relay", config.relayPool)
+	if err != nil {
+		return "", err
+	}
+	bootstraps, err := canonicalPool("bootstrap", config.bootstrapPool)
+	if err != nil {
+		return "", err
+	}
+	canonical := "v1\nrelay\n" + strings.Join(relays, "\n") +
+		"\nbootstrap\n" + strings.Join(bootstraps, "\n") +
+		fmt.Sprintf("\ndesired\n%d", config.desiredRelayReservations)
+	sum := sha256.Sum256([]byte(canonical))
+	return fmt.Sprintf("%x", sum[:]), nil
 }
 
 func peerPoolsEqual(a, b []peer.AddrInfo) bool {

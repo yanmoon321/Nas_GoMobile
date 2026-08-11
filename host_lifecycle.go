@@ -21,15 +21,16 @@ import (
 
 // StartHostResult is the gomobile-compatible host startup result.
 type StartHostResult struct {
-	PeerID                   string
-	PrivKeyBytes             []byte
-	IsNewKey                 bool
-	P2pPort                  int
-	HostInstanceID           string
-	InfrastructureMode       string
-	RelayCandidateCount      int
-	BootstrapCandidateCount  int
-	DesiredRelayReservations int
+	PeerID                    string
+	PrivKeyBytes              []byte
+	IsNewKey                  bool
+	P2pPort                   int
+	HostInstanceID            string
+	InfrastructureMode        string
+	RelayCandidateCount       int
+	BootstrapCandidateCount   int
+	DesiredRelayReservations  int
+	InfrastructureFingerprint string
 }
 
 // StartHost starts only the libp2p host and does not connect a target.
@@ -82,6 +83,10 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	if explicitInfrastructure {
 		infrastructureMode = "explicit_pool"
 	}
+	infrastructureFingerprint, err := peerInfrastructureFingerprint(infrastructure)
+	if err != nil {
+		return nil, fmt.Errorf("计算 Peer 基础设施指纹失败: %w", err)
+	}
 	if existingHost != nil && existingHostID != "" {
 		if existingHostStopping {
 			return nil, fmt.Errorf("running Host lifecycle is stopping")
@@ -93,14 +98,15 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 			return nil, fmt.Errorf("running Host has no matching Identify runtime")
 		}
 		return &StartHostResult{
-			PeerID:                   existingHost.ID().String(),
-			IsNewKey:                 false,
-			P2pPort:                  existingPort,
-			HostInstanceID:           existingHostID,
-			InfrastructureMode:       infrastructureMode,
-			RelayCandidateCount:      len(infrastructure.relayPool),
-			BootstrapCandidateCount:  len(infrastructure.bootstrapPool),
-			DesiredRelayReservations: infrastructure.desiredRelayReservations,
+			PeerID:                    existingHost.ID().String(),
+			IsNewKey:                  false,
+			P2pPort:                   existingPort,
+			HostInstanceID:            existingHostID,
+			InfrastructureMode:        infrastructureMode,
+			RelayCandidateCount:       len(infrastructure.relayPool),
+			BootstrapCandidateCount:   len(infrastructure.bootstrapPool),
+			DesiredRelayReservations:  infrastructure.desiredRelayReservations,
+			InfrastructureFingerprint: infrastructureFingerprint,
 		}, nil
 	}
 
@@ -285,6 +291,11 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	n.udpPort = udpPort
 	n.identifyRuntime = identifyRuntime
 	n.hostLifecycleEverStarted = true
+	n.activeInfrastructureMode = infrastructureMode
+	n.activeRelayCandidateCount = len(infrastructure.relayPool)
+	n.activeBootstrapCandidateCount = len(infrastructure.bootstrapPool)
+	n.activeDesiredRelayReservations = infrastructure.desiredRelayReservations
+	n.activeInfrastructureFingerprint = infrastructureFingerprint
 	n.resetTransportContractForHostLocked(hostInstanceID)
 	n.mu.Unlock()
 	if previousCancel != nil {
@@ -313,15 +324,16 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	n.registerStreamHandlers(h)
 
 	return &StartHostResult{
-		PeerID:                   h.ID().String(),
-		PrivKeyBytes:             newPrivKeyBytes,
-		IsNewKey:                 isNewKey,
-		P2pPort:                  p2pPort,
-		HostInstanceID:           hostInstanceID,
-		InfrastructureMode:       infrastructureMode,
-		RelayCandidateCount:      len(infrastructure.relayPool),
-		BootstrapCandidateCount:  len(infrastructure.bootstrapPool),
-		DesiredRelayReservations: infrastructure.desiredRelayReservations,
+		PeerID:                    h.ID().String(),
+		PrivKeyBytes:              newPrivKeyBytes,
+		IsNewKey:                  isNewKey,
+		P2pPort:                   p2pPort,
+		HostInstanceID:            hostInstanceID,
+		InfrastructureMode:        infrastructureMode,
+		RelayCandidateCount:       len(infrastructure.relayPool),
+		BootstrapCandidateCount:   len(infrastructure.bootstrapPool),
+		DesiredRelayReservations:  infrastructure.desiredRelayReservations,
+		InfrastructureFingerprint: infrastructureFingerprint,
 	}, nil
 }
 
@@ -435,6 +447,11 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 	n.hostLifecycleToken = nil
 	n.identifyRuntime = nil
 	n.hostStopping = false
+	n.activeInfrastructureMode = ""
+	n.activeRelayCandidateCount = 0
+	n.activeBootstrapCandidateCount = 0
+	n.activeDesiredRelayReservations = 0
+	n.activeInfrastructureFingerprint = ""
 	n.activeTargetAttemptID = ""
 	n.activeTargetAttemptPeerID = ""
 	n.mu.Unlock()

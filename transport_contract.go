@@ -145,10 +145,15 @@ func activePathFromPrimaryPath(primary string) string {
 // TransportCapabilitiesV1 is the read-only handshake used by Flutter to
 // reattach to a native host that survived a Dart isolate restart.
 type TransportCapabilitiesV1 struct {
-	SchemaVersion            int
-	TransportContractVersion int
-	HostInstanceID           string
-	PeerID                   string
+	SchemaVersion             int
+	TransportContractVersion  int
+	HostInstanceID            string
+	PeerID                    string
+	InfrastructureMode        string
+	RelayCandidateCount       int
+	BootstrapCandidateCount   int
+	DesiredRelayReservations  int
+	InfrastructureFingerprint string
 	// Active transaction identity is a read-only reattachment hint for a Dart
 	// isolate restart. It never creates or replaces the Go transaction.
 	ActiveConnectionAttemptID string
@@ -190,10 +195,15 @@ func (n *MobileNode) GetTransportCapabilitiesV1() *TransportCapabilitiesV1 {
 		return nil
 	}
 	capabilities := &TransportCapabilitiesV1{
-		SchemaVersion:            1,
-		TransportContractVersion: 1,
-		HostInstanceID:           n.hostInstanceID,
-		PeerID:                   n.h.ID().String(),
+		SchemaVersion:             1,
+		TransportContractVersion:  1,
+		HostInstanceID:            n.hostInstanceID,
+		PeerID:                    n.h.ID().String(),
+		InfrastructureMode:        n.activeInfrastructureMode,
+		RelayCandidateCount:       n.activeRelayCandidateCount,
+		BootstrapCandidateCount:   n.activeBootstrapCandidateCount,
+		DesiredRelayReservations:  n.activeDesiredRelayReservations,
+		InfrastructureFingerprint: n.activeInfrastructureFingerprint,
 	}
 	if n.activeTargetAttemptID != "" && n.activeTargetAttemptPeerID != "" {
 		capabilities.ActiveConnectionAttemptID = n.activeTargetAttemptID

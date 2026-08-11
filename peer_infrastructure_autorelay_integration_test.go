@@ -66,6 +66,13 @@ func TestConfiguredStartHostMaintainsTwoReservationsAcrossRelayFailure(t *testin
 	if clientHost == nil {
 		t.Fatal("StartHost did not publish a Host")
 	}
+	capabilities := node.GetTransportCapabilitiesV1()
+	if capabilities == nil || capabilities.InfrastructureMode != "explicit_pool" ||
+		capabilities.RelayCandidateCount != 3 || capabilities.BootstrapCandidateCount != 1 ||
+		capabilities.DesiredRelayReservations != 2 || capabilities.InfrastructureFingerprint == "" ||
+		capabilities.InfrastructureFingerprint != started.InfrastructureFingerprint {
+		t.Fatalf("running Host capabilities lost infrastructure diagnostics: %+v", capabilities)
+	}
 
 	initial := waitForRelaySet(t, clientHost, 2, 15*time.Second)
 	if got := clientHost.Network().Connectedness(bootstrap.ID()); got != network.NotConnected {
