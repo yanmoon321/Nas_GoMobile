@@ -2,6 +2,7 @@ package nasapp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -251,6 +252,63 @@ func TestPeerConnectionRegistryReleasesOnlyDialerOwnedTransport(t *testing.T) {
 	}
 }
 
+func TestPeerConnectionRegistryReleasesLateSuccessfulTransportAfterLastWaiterCancels(t *testing.T) {
+	target := newTestPeerID(t)
+	transport := &fakeRegistryTransportLease{}
+	dialer := &lateSuccessRegistryDialer{
+		started:   make(chan struct{}),
+		unblock:   make(chan struct{}),
+		transport: transport,
+	}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{
+			ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")},
+		}},
+		dialer: dialer,
+		now:    time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := registry.acquire(ctx, peerConnectionAcquireRequest{
+			target: target, purpose: peerConnectionPurposeNAS, requestID: "cancel-late-success",
+		})
+		result <- err
+	}()
+	select {
+	case <-dialer.started:
+	case <-time.After(time.Second):
+		t.Fatal("Host dial did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("acquire error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled waiter did not return")
+	}
+	close(dialer.unblock)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if transport.releaseCount() == 1 {
+			registry.mu.Lock()
+			_, retained := registry.peers[target]
+			registry.mu.Unlock()
+			if retained {
+				t.Fatal("late successful transport released but peer state remains")
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("late successful transport release count = %d, want 1", transport.releaseCount())
+}
+
 func waitForRegistryDialWaiters(t *testing.T, registry *peerConnectionRegistry, target peer.ID, want int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -326,6 +384,19 @@ type fakeRegistryDialer struct {
 	dialedSet    resolvedDialSet
 	hasDialedSet bool
 	transport    *fakeRegistryTransportLease
+}
+
+type lateSuccessRegistryDialer struct {
+	started   chan struct{}
+	unblock   chan struct{}
+	transport peerConnectionTransportLease
+	start     sync.Once
+}
+
+func (d *lateSuccessRegistryDialer) connect(_ context.Context, _ resolvedDialSet) (peerConnectionTransportLease, error) {
+	d.start.Do(func() { close(d.started) })
+	<-d.unblock
+	return d.transport, nil
 }
 
 func (d *fakeRegistryDialer) connect(_ context.Context, dialSet resolvedDialSet) (peerConnectionTransportLease, error) {

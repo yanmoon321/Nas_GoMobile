@@ -182,9 +182,7 @@ func (r *peerConnectionRegistry) acquire(ctx context.Context, request peerConnec
 		dial := state.dialing
 		dial.waiters++
 		r.mu.Unlock()
-		if err := r.waitForDial(ctx, request.target, state, dial); err != nil {
-			return peerConnectionLease{}, err
-		}
+		return r.waitForDialAndClaim(ctx, request.target, state, dial, request, requestKey)
 	}
 }
 
@@ -268,26 +266,34 @@ func (r *peerConnectionRegistry) runDial(ctx context.Context, target peer.ID, st
 			err = errPeerConnectionRegistryInvalid
 		}
 	}
+	var abandoned peerConnectionTransportLease
+	if err == nil {
+		abandoned = transport
+	}
 	r.mu.Lock()
 	dial.err = err
 	if r.peers[target] == state && state.dialing == dial {
 		state.dialing = nil
-		state.connected = err == nil
-		if err == nil {
+		state.connected = err == nil && dial.waiters > 0
+		if state.connected {
 			state.transport = transport
+			abandoned = nil
 		}
-		if err != nil && len(state.leases) == 0 && state.closing == nil {
+		if !state.connected && len(state.leases) == 0 && state.closing == nil {
 			delete(r.peers, target)
 		}
 	}
 	close(dial.done)
 	r.mu.Unlock()
 	dial.cancel()
+	if abandoned != nil {
+		_ = abandoned.release()
+	}
 }
 
 // The Registry is deliberately agnostic about source priority, but it must not
 // flatten a resolver result into peer.AddrInfo: source and expiry are required
-// by the future Host adapter to keep network-generation eviction enforceable.
+// by the Host adapter to keep network-generation eviction enforceable.
 func activeRegistryDialSet(dialSet resolvedDialSet, target peer.ID, now time.Time) (resolvedDialSet, error) {
 	if dialSet.peerID != target {
 		return resolvedDialSet{}, errResolvedPeerRecordPeerMismatch
@@ -324,21 +330,88 @@ func cloneRegistryDialSet(source resolvedDialSet) resolvedDialSet {
 	return cloned
 }
 
-func (r *peerConnectionRegistry) waitForDial(ctx context.Context, target peer.ID, state *peerConnectionRegistryPeer, dial *peerConnectionRegistryDial) error {
+func (r *peerConnectionRegistry) waitForDialAndClaim(
+	ctx context.Context,
+	target peer.ID,
+	state *peerConnectionRegistryPeer,
+	dial *peerConnectionRegistryDial,
+	request peerConnectionAcquireRequest,
+	requestKey string,
+) (peerConnectionLease, error) {
 	select {
 	case <-dial.done:
-		return dial.err
+		r.mu.Lock()
+		if dial.waiters > 0 {
+			dial.waiters--
+		}
+		if r.peers[target] != state {
+			err := dial.err
+			r.mu.Unlock()
+			if err == nil {
+				err = errPeerConnectionRegistryInvalid
+			}
+			return peerConnectionLease{}, err
+		}
+		if dial.err != nil {
+			err := dial.err
+			r.mu.Unlock()
+			return peerConnectionLease{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			transport := r.detachUnclaimedTransportLocked(target, state, dial)
+			r.mu.Unlock()
+			return peerConnectionLease{}, releaseAbandonedRegistryTransport(transport, err)
+		}
+		if leaseID := state.requests[requestKey]; leaseID != "" {
+			if lease, ok := state.leases[leaseID]; ok {
+				r.mu.Unlock()
+				return lease, nil
+			}
+			delete(state.requests, requestKey)
+		}
+		lease, err := r.issueLeaseLocked(target, state, request, requestKey)
+		if err != nil {
+			transport := r.detachUnclaimedTransportLocked(target, state, dial)
+			r.mu.Unlock()
+			return peerConnectionLease{}, releaseAbandonedRegistryTransport(transport, err)
+		}
+		r.mu.Unlock()
+		return lease, nil
 	case <-ctx.Done():
 		r.mu.Lock()
-		if r.peers[target] == state && state.dialing == dial && dial.waiters > 0 {
+		if r.peers[target] == state && dial.waiters > 0 {
 			dial.waiters--
-			if dial.waiters == 0 {
+			if state.dialing == dial && dial.waiters == 0 {
 				dial.cancel()
 			}
 		}
+		transport := r.detachUnclaimedTransportLocked(target, state, dial)
 		r.mu.Unlock()
-		return ctx.Err()
+		return peerConnectionLease{}, releaseAbandonedRegistryTransport(transport, ctx.Err())
 	}
+}
+
+func (r *peerConnectionRegistry) detachUnclaimedTransportLocked(
+	target peer.ID,
+	state *peerConnectionRegistryPeer,
+	dial *peerConnectionRegistryDial,
+) peerConnectionTransportLease {
+	if r.peers[target] != state || state.dialing != nil || dial.waiters != 0 ||
+		!state.connected || len(state.leases) != 0 || state.closing != nil {
+		return nil
+	}
+	transport := state.transport
+	state.transport = nil
+	state.connected = false
+	delete(r.peers, target)
+	return transport
+}
+
+func releaseAbandonedRegistryTransport(transport peerConnectionTransportLease, cause error) error {
+	if transport == nil {
+		return cause
+	}
+	return errors.Join(cause, transport.release())
 }
 
 func waitForRegistryChannel(ctx context.Context, done <-chan struct{}) error {
