@@ -163,6 +163,70 @@ func TestPeerConnectionRegistryCancelledWaiterDoesNotCancelSharedDial(t *testing
 	}
 }
 
+func TestPeerConnectionRegistryPreservesResolvedCandidateMetadataForDialer(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Now().UTC()
+	resolver := &fakeRegistryResolver{dialSet: resolvedDialSet{
+		peerID: target,
+		candidates: []resolvedDialCandidate{{
+			addr:      ma.StringCast("/ip4/127.0.0.1/tcp/4001"),
+			source:    peerAddressSourceDHT,
+			expiresAt: now.Add(time.Minute),
+		}},
+	}}
+	dialer := &fakeRegistryDialer{}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "metadata",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := dialer.lastDialSet()
+	if !ok || got.peerID != target || len(got.candidates) != 1 {
+		t.Fatalf("dialer set = %+v, present=%t", got, ok)
+	}
+	if got.candidates[0].source != peerAddressSourceDHT || !got.candidates[0].expiresAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("candidate metadata = %+v, want dht and expiry", got.candidates[0])
+	}
+}
+
+func TestPeerConnectionRegistryDropsExpiredCandidateBeforeDial(t *testing.T) {
+	target := newTestPeerID(t)
+	now := time.Now().UTC()
+	resolver := &fakeRegistryResolver{dialSet: resolvedDialSet{
+		peerID: target,
+		candidates: []resolvedDialCandidate{
+			{addr: ma.StringCast("/ip4/127.0.0.1/tcp/4001"), source: peerAddressSourceDHT, expiresAt: now.Add(-time.Second)},
+			{addr: ma.StringCast("/ip4/127.0.0.1/tcp/4002"), source: peerAddressSourceDirectory, expiresAt: now.Add(time.Minute)},
+		},
+	}}
+	dialer := &fakeRegistryDialer{}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "expiry",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := dialer.lastDialSet()
+	if !ok || len(got.candidates) != 1 || got.candidates[0].addr.String() != "/ip4/127.0.0.1/tcp/4002" {
+		t.Fatalf("dialed candidates = %+v, present=%t", got.candidates, ok)
+	}
+}
+
 func waitForRegistryDialWaiters(t *testing.T, registry *peerConnectionRegistry, target peer.ID, want int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -185,18 +249,30 @@ func waitForRegistryDialWaiters(t *testing.T, registry *peerConnectionRegistry, 
 type fakeRegistryResolver struct {
 	mu      sync.Mutex
 	result  peer.AddrInfo
+	dialSet resolvedDialSet
 	calls   int
 	started chan struct{}
 	unblock chan struct{}
 	start   sync.Once
 }
 
-func (r *fakeRegistryResolver) resolve(ctx context.Context, target peer.ID) (peer.AddrInfo, error) {
+func (r *fakeRegistryResolver) resolve(ctx context.Context, target peer.ID) (resolvedDialSet, error) {
 	r.mu.Lock()
 	r.calls++
-	if r.result.ID != target {
+	dialSet := r.dialSet
+	if dialSet.peerID == "" {
+		dialSet = resolvedDialSet{peerID: r.result.ID, candidates: make([]resolvedDialCandidate, 0, len(r.result.Addrs))}
+		for _, addr := range r.result.Addrs {
+			dialSet.candidates = append(dialSet.candidates, resolvedDialCandidate{
+				addr:      addr,
+				source:    peerAddressSourceLegacy,
+				expiresAt: time.Now().Add(time.Minute),
+			})
+		}
+	}
+	if dialSet.peerID != target {
 		r.mu.Unlock()
-		return peer.AddrInfo{}, errResolvedPeerRecordPeerMismatch
+		return resolvedDialSet{}, errResolvedPeerRecordPeerMismatch
 	}
 	started := r.started
 	unblock := r.unblock
@@ -208,10 +284,10 @@ func (r *fakeRegistryResolver) resolve(ctx context.Context, target peer.ID) (pee
 		select {
 		case <-unblock:
 		case <-ctx.Done():
-			return peer.AddrInfo{}, ctx.Err()
+			return resolvedDialSet{}, ctx.Err()
 		}
 	}
-	return r.result, nil
+	return dialSet, nil
 }
 
 func (r *fakeRegistryResolver) callCount() int {
@@ -221,15 +297,19 @@ func (r *fakeRegistryResolver) callCount() int {
 }
 
 type fakeRegistryDialer struct {
-	mu     sync.Mutex
-	calls  int
-	closes int
+	mu           sync.Mutex
+	calls        int
+	closes       int
+	dialedSet    resolvedDialSet
+	hasDialedSet bool
 }
 
-func (d *fakeRegistryDialer) connect(_ context.Context, _ peer.AddrInfo) error {
+func (d *fakeRegistryDialer) connect(_ context.Context, dialSet resolvedDialSet) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls++
+	d.dialedSet = cloneRegistryDialSet(dialSet)
+	d.hasDialedSet = true
 	return nil
 }
 
@@ -250,4 +330,13 @@ func (d *fakeRegistryDialer) closeCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.closes
+}
+
+func (d *fakeRegistryDialer) lastDialSet() (resolvedDialSet, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.hasDialedSet {
+		return resolvedDialSet{}, false
+	}
+	return cloneRegistryDialSet(d.dialedSet), true
 }

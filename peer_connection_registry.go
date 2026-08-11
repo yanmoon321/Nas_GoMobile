@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 )
 
 var (
@@ -47,11 +48,11 @@ type peerConnectionLease struct {
 }
 
 type peerConnectionResolver interface {
-	resolve(context.Context, peer.ID) (peer.AddrInfo, error)
+	resolve(context.Context, peer.ID) (resolvedDialSet, error)
 }
 
 type peerConnectionDialer interface {
-	connect(context.Context, peer.AddrInfo) error
+	connect(context.Context, resolvedDialSet) error
 	close(peer.ID) error
 }
 
@@ -247,12 +248,12 @@ func (r *peerConnectionRegistry) issueLeaseLocked(target peer.ID, state *peerCon
 }
 
 func (r *peerConnectionRegistry) runDial(ctx context.Context, target peer.ID, state *peerConnectionRegistryPeer, dial *peerConnectionRegistryDial) {
-	addrInfo, err := r.resolver.resolve(ctx, target)
-	if err == nil && addrInfo.ID != target {
-		err = errResolvedPeerRecordPeerMismatch
+	dialSet, err := r.resolver.resolve(ctx, target)
+	if err == nil {
+		dialSet, err = activeRegistryDialSet(dialSet, target, r.now())
 	}
 	if err == nil {
-		err = r.dialer.connect(ctx, addrInfo)
+		err = r.dialer.connect(ctx, cloneRegistryDialSet(dialSet))
 	}
 	r.mu.Lock()
 	dial.err = err
@@ -266,6 +267,45 @@ func (r *peerConnectionRegistry) runDial(ctx context.Context, target peer.ID, st
 	close(dial.done)
 	r.mu.Unlock()
 	dial.cancel()
+}
+
+// The Registry is deliberately agnostic about source priority, but it must not
+// flatten a resolver result into peer.AddrInfo: source and expiry are required
+// by the future Host adapter to keep network-generation eviction enforceable.
+func activeRegistryDialSet(dialSet resolvedDialSet, target peer.ID, now time.Time) (resolvedDialSet, error) {
+	if dialSet.peerID != target {
+		return resolvedDialSet{}, errResolvedPeerRecordPeerMismatch
+	}
+	current := resolvedDialSet{peerID: target, candidates: make([]resolvedDialCandidate, 0, len(dialSet.candidates))}
+	for _, candidate := range dialSet.candidates {
+		if candidate.addr == nil || !isPeerResolverSource(candidate.source) {
+			return resolvedDialSet{}, errResolvedPeerRecordInvalid
+		}
+		if !candidate.expiresAt.After(now) {
+			continue
+		}
+		current.candidates = append(current.candidates, candidate)
+	}
+	if len(current.candidates) == 0 {
+		return resolvedDialSet{}, errPeerResolverPeerNotFound
+	}
+	return current, nil
+}
+
+func cloneRegistryDialSet(source resolvedDialSet) resolvedDialSet {
+	cloned := resolvedDialSet{peerID: source.peerID, candidates: make([]resolvedDialCandidate, 0, len(source.candidates))}
+	for _, candidate := range source.candidates {
+		copyAddr, err := multiaddr.NewMultiaddrBytes(candidate.addr.Bytes())
+		if err != nil {
+			continue
+		}
+		cloned.candidates = append(cloned.candidates, resolvedDialCandidate{
+			addr:      copyAddr,
+			source:    candidate.source,
+			expiresAt: candidate.expiresAt,
+		})
+	}
+	return cloned
 }
 
 func (r *peerConnectionRegistry) waitForDial(ctx context.Context, target peer.ID, state *peerConnectionRegistryPeer, dial *peerConnectionRegistryDial) error {
