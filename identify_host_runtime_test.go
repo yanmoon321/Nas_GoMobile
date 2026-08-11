@@ -180,6 +180,55 @@ func TestIdentifyHostRuntimeCloseCancelsNetworkChangeAndCoalescesClosers(t *test
 	}
 }
 
+func TestIdentifyHostRuntimeOwnsRegistryLifecycleWithoutClosingHostConnection(t *testing.T) {
+	local := newIdentifyAdapterTestHost(t)
+	remote := newIdentifyAdapterTestHost(t)
+	connectIdentifyAdapterTestHosts(t, local, remote)
+	runtime := newIdentifyHostRuntimeForTest(t, local)
+
+	lease, err := runtime.acquirePeerConnection(context.Background(), peerConnectionAcquireRequest{
+		target: remote.ID(), purpose: peerConnectionPurposeMailbox, requestID: "runtime-mailbox",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.registry.mu.Lock()
+	state := runtime.registry.peers[remote.ID()]
+	var rawTransport peerConnectionTransportLease
+	if state != nil {
+		rawTransport = state.transport
+	}
+	transport, ok := rawTransport.(*hostPeerConnectionTransportLease)
+	runtime.registry.mu.Unlock()
+	if !ok || transport.tag == "" {
+		t.Fatalf("runtime Registry transport = %T", rawTransport)
+	}
+	if !local.ConnManager().IsProtected(remote.ID(), transport.tag) {
+		t.Fatal("runtime Registry lease did not protect the shared connection")
+	}
+
+	if err := runtime.close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.registry.hasLease(lease.leaseID) {
+		t.Fatal("runtime Close retained Registry lease")
+	}
+	if local.ConnManager().IsProtected(remote.ID(), transport.tag) {
+		t.Fatal("runtime Close retained Registry protection")
+	}
+	if local.Network().Connectedness(remote.ID()) != network.Connected {
+		t.Fatal("runtime Close closed the Host-owned connection")
+	}
+	if _, err := runtime.acquirePeerConnection(context.Background(), peerConnectionAcquireRequest{
+		target: remote.ID(), purpose: peerConnectionPurposeNAS, requestID: "after-runtime-close",
+	}); !errors.Is(err, errIdentifyNetworkRoundUnavailable) {
+		t.Fatalf("acquire after runtime Close = %v", err)
+	}
+	if err := runtime.releasePeerConnection(lease.leaseID); err != nil {
+		t.Fatalf("late release after runtime Close: %v", err)
+	}
+}
+
 func newIdentifyHostRuntimeForTest(t *testing.T, local host.Host) *identifyHostRuntime {
 	t.Helper()
 	runtime, err := newIdentifyHostRuntime(identifyHostRuntimeConfig{

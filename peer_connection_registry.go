@@ -16,6 +16,7 @@ var (
 	errPeerConnectionRegistryInvalid  = errors.New("peer connection registry request is invalid")
 	errPeerConnectionRegistryCapacity = errors.New("peer connection registry capacity reached")
 	errPeerConnectionRegistryClosed   = errors.New("peer connection registry is closed")
+	errPeerConnectionReleasePending   = errors.New("peer connection transport release is pending")
 )
 
 const (
@@ -78,20 +79,23 @@ type peerConnectionRegistry struct {
 	now         func() time.Time
 	maxPeers    int
 	dialTimeout time.Duration
+	closeGate   chan struct{}
 
-	mu     sync.Mutex
-	closed bool
-	peers  map[peer.ID]*peerConnectionRegistryPeer
-	leases map[string]peer.ID
+	mu              sync.Mutex
+	closed          bool
+	peers           map[peer.ID]*peerConnectionRegistryPeer
+	leases          map[string]peer.ID
+	pendingReleases map[string]peer.ID
 }
 
 type peerConnectionRegistryPeer struct {
-	connected bool
-	dialing   *peerConnectionRegistryDial
-	closing   chan struct{}
-	transport peerConnectionTransportLease
-	leases    map[string]peerConnectionLease
-	requests  map[string]string
+	connected        bool
+	dialing          *peerConnectionRegistryDial
+	closing          chan struct{}
+	transport        peerConnectionTransportLease
+	pendingReleaseID string
+	leases           map[string]peerConnectionLease
+	requests         map[string]string
 }
 
 type peerConnectionRegistryDial struct {
@@ -114,14 +118,18 @@ func newPeerConnectionRegistry(config peerConnectionRegistryConfig) (*peerConnec
 	if config.maxPeers < 1 || config.dialTimeout <= 0 {
 		return nil, errPeerConnectionRegistryInvalid
 	}
+	closeGate := make(chan struct{}, 1)
+	closeGate <- struct{}{}
 	return &peerConnectionRegistry{
-		resolver:    config.resolver,
-		dialer:      config.dialer,
-		now:         config.now,
-		maxPeers:    config.maxPeers,
-		dialTimeout: config.dialTimeout,
-		peers:       make(map[peer.ID]*peerConnectionRegistryPeer),
-		leases:      make(map[string]peer.ID),
+		resolver:        config.resolver,
+		dialer:          config.dialer,
+		now:             config.now,
+		maxPeers:        config.maxPeers,
+		dialTimeout:     config.dialTimeout,
+		closeGate:       closeGate,
+		peers:           make(map[peer.ID]*peerConnectionRegistryPeer),
+		leases:          make(map[string]peer.ID),
+		pendingReleases: make(map[string]peer.ID),
 	}, nil
 }
 
@@ -169,6 +177,10 @@ func (r *peerConnectionRegistry) acquire(ctx context.Context, request peerConnec
 			}
 			continue
 		}
+		if state.pendingReleaseID != "" {
+			r.mu.Unlock()
+			return peerConnectionLease{}, errPeerConnectionReleasePending
+		}
 		if state.connected {
 			lease, err := r.issueLeaseLocked(request.target, state, request, requestKey)
 			r.mu.Unlock()
@@ -190,46 +202,82 @@ func (r *peerConnectionRegistry) release(leaseID string) error {
 	if r == nil || leaseID == "" {
 		return nil
 	}
-	r.mu.Lock()
-	target, ok := r.leases[leaseID]
-	if !ok {
-		r.mu.Unlock()
-		return nil
-	}
-	state := r.peers[target]
-	if state == nil {
-		delete(r.leases, leaseID)
-		r.mu.Unlock()
-		return nil
-	}
-	requestKey := leaseRequestKey(state, leaseID)
-	delete(state.leases, leaseID)
-	if requestKey != "" {
-		delete(state.requests, requestKey)
-	}
-	delete(r.leases, leaseID)
-	if len(state.leases) > 0 || state.dialing != nil || state.closing != nil {
-		r.mu.Unlock()
-		return nil
-	}
-	state.closing = make(chan struct{})
-	closing := state.closing
-	transport := state.transport
-	state.transport = nil
-	r.mu.Unlock()
-
-	closeErr := transport.release()
-	r.mu.Lock()
-	if r.peers[target] == state {
-		state.connected = false
-		state.closing = nil
-		if len(state.leases) == 0 && state.dialing == nil {
-			delete(r.peers, target)
+	for {
+		r.mu.Lock()
+		target, active := r.leases[leaseID]
+		if pendingTarget, pending := r.pendingReleases[leaseID]; pending {
+			target = pendingTarget
+			active = false
 		}
+		state := r.peers[target]
+		if target == "" || state == nil {
+			delete(r.leases, leaseID)
+			delete(r.pendingReleases, leaseID)
+			r.mu.Unlock()
+			return nil
+		}
+		if state.closing != nil {
+			closing := state.closing
+			r.mu.Unlock()
+			<-closing
+			continue
+		}
+		if active {
+			requestKey := leaseRequestKey(state, leaseID)
+			delete(state.leases, leaseID)
+			if requestKey != "" {
+				delete(state.requests, requestKey)
+			}
+			delete(r.leases, leaseID)
+			if len(state.leases) > 0 || state.dialing != nil {
+				r.mu.Unlock()
+				return nil
+			}
+			state.pendingReleaseID = leaseID
+			r.pendingReleases[leaseID] = target
+		} else if state.pendingReleaseID != leaseID {
+			delete(r.pendingReleases, leaseID)
+			r.mu.Unlock()
+			return nil
+		}
+		transport := state.transport
+		if transport == nil {
+			delete(r.pendingReleases, leaseID)
+			state.pendingReleaseID = ""
+			r.mu.Unlock()
+			return nil
+		}
+		state.closing = make(chan struct{})
+		closing := state.closing
+		r.mu.Unlock()
+		return r.finishPeerConnectionRelease(target, state, leaseID, closing, transport)
 	}
-	close(closing)
+}
+
+func (r *peerConnectionRegistry) finishPeerConnectionRelease(
+	target peer.ID,
+	state *peerConnectionRegistryPeer,
+	leaseID string,
+	closing chan struct{},
+	transport peerConnectionTransportLease,
+) error {
+	releaseErr := transport.release()
+	r.mu.Lock()
+	if r.peers[target] == state && state.closing == closing {
+		state.closing = nil
+		if releaseErr == nil {
+			delete(r.pendingReleases, leaseID)
+			state.pendingReleaseID = ""
+			state.transport = nil
+			state.connected = false
+			if len(state.leases) == 0 && state.dialing == nil {
+				delete(r.peers, target)
+			}
+		}
+		close(closing)
+	}
 	r.mu.Unlock()
-	return closeErr
+	return releaseErr
 }
 
 func (r *peerConnectionRegistry) hasLease(leaseID string) bool {
@@ -240,6 +288,105 @@ func (r *peerConnectionRegistry) hasLease(leaseID string) bool {
 	defer r.mu.Unlock()
 	_, ok := r.leases[leaseID]
 	return ok
+}
+
+func (r *peerConnectionRegistry) close(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	if ctx == nil {
+		return errPeerConnectionRegistryInvalid
+	}
+	select {
+	case <-r.closeGate:
+		defer func() { r.closeGate <- struct{}{} }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	r.mu.Lock()
+	r.closed = true
+	r.leases = make(map[string]peer.ID)
+	for _, state := range r.peers {
+		state.leases = make(map[string]peerConnectionLease)
+		state.requests = make(map[string]string)
+		if state.dialing != nil {
+			state.dialing.cancel()
+		}
+	}
+	r.mu.Unlock()
+
+	for {
+		wait, transport, target, state := r.nextRegistryCloseStep()
+		if wait != nil {
+			if err := waitForRegistryChannel(ctx, wait); err != nil {
+				return err
+			}
+			continue
+		}
+		if transport == nil {
+			return nil
+		}
+		releaseErr := transport.release()
+		r.mu.Lock()
+		if r.peers[target] == state {
+			closing := state.closing
+			state.closing = nil
+			if releaseErr == nil {
+				r.clearPendingReleasesForTargetLocked(target, state)
+				state.transport = nil
+				state.connected = false
+				if state.dialing == nil {
+					delete(r.peers, target)
+				}
+			}
+			close(closing)
+		}
+		r.mu.Unlock()
+		if releaseErr != nil {
+			return releaseErr
+		}
+	}
+}
+
+func (r *peerConnectionRegistry) nextRegistryCloseStep() (
+	wait <-chan struct{},
+	transport peerConnectionTransportLease,
+	target peer.ID,
+	state *peerConnectionRegistryPeer,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for candidateTarget, candidateState := range r.peers {
+		if candidateState.dialing != nil {
+			return candidateState.dialing.done, nil, "", nil
+		}
+		if candidateState.closing != nil {
+			return candidateState.closing, nil, "", nil
+		}
+		if candidateState.transport != nil {
+			candidateState.closing = make(chan struct{})
+			return nil, candidateState.transport, candidateTarget, candidateState
+		}
+		r.clearPendingReleasesForTargetLocked(candidateTarget, candidateState)
+		delete(r.peers, candidateTarget)
+	}
+	return nil, nil, "", nil
+}
+
+func (r *peerConnectionRegistry) clearPendingReleasesForTargetLocked(
+	target peer.ID,
+	state *peerConnectionRegistryPeer,
+) {
+	if state.pendingReleaseID != "" {
+		delete(r.pendingReleases, state.pendingReleaseID)
+		state.pendingReleaseID = ""
+	}
+	for leaseID, pendingTarget := range r.pendingReleases {
+		if pendingTarget == target {
+			delete(r.pendingReleases, leaseID)
+		}
+	}
 }
 
 func (r *peerConnectionRegistry) issueLeaseLocked(target peer.ID, state *peerConnectionRegistryPeer, request peerConnectionAcquireRequest, requestKey string) (peerConnectionLease, error) {
@@ -270,25 +417,57 @@ func (r *peerConnectionRegistry) runDial(ctx context.Context, target peer.ID, st
 	if err == nil {
 		abandoned = transport
 	}
+	var abandonedClosing chan struct{}
 	r.mu.Lock()
 	dial.err = err
 	if r.peers[target] == state && state.dialing == dial {
-		state.dialing = nil
-		state.connected = err == nil && dial.waiters > 0
+		if r.closed {
+			dial.err = errPeerConnectionRegistryClosed
+		}
+		state.connected = !r.closed && err == nil && dial.waiters > 0
 		if state.connected {
 			state.transport = transport
 			abandoned = nil
 		}
+		if abandoned != nil {
+			// Keep the successful late transport visible as a closing state so
+			// Registry Close cannot finish before its protection is released.
+			state.connected = true
+			state.transport = abandoned
+			state.closing = make(chan struct{})
+			abandonedClosing = state.closing
+		}
+	}
+	r.mu.Unlock()
+	dial.cancel()
+	var releaseErr error
+	if abandoned != nil {
+		releaseErr = abandoned.release()
+	}
+	r.mu.Lock()
+	if r.peers[target] == state && state.dialing == dial {
+		if r.closed && !errors.Is(dial.err, errPeerConnectionRegistryClosed) {
+			dial.err = errors.Join(errPeerConnectionRegistryClosed, dial.err)
+		}
+		state.dialing = nil
+		if abandonedClosing != nil && state.closing == abandonedClosing {
+			state.closing = nil
+			if releaseErr == nil {
+				state.transport = nil
+				state.connected = false
+			} else if dial.err == nil || errors.Is(dial.err, errPeerConnectionRegistryClosed) {
+				dial.err = errors.Join(dial.err, releaseErr)
+			}
+			close(abandonedClosing)
+		}
 		if !state.connected && len(state.leases) == 0 && state.closing == nil {
 			delete(r.peers, target)
 		}
+	} else if releaseErr != nil && dial.err == nil {
+		dial.err = releaseErr
 	}
 	close(dial.done)
 	r.mu.Unlock()
-	dial.cancel()
-	if abandoned != nil {
-		_ = abandoned.release()
-	}
 }
 
 // The Registry is deliberately agnostic about source priority, but it must not
@@ -352,15 +531,20 @@ func (r *peerConnectionRegistry) waitForDialAndClaim(
 			}
 			return peerConnectionLease{}, err
 		}
+		if r.closed {
+			transport := r.prepareAbandonedTransportReleaseLocked(target, state, dial)
+			r.mu.Unlock()
+			return peerConnectionLease{}, r.releaseAbandonedTransport(transport, errPeerConnectionRegistryClosed)
+		}
 		if dial.err != nil {
 			err := dial.err
 			r.mu.Unlock()
 			return peerConnectionLease{}, err
 		}
 		if err := ctx.Err(); err != nil {
-			transport := r.detachUnclaimedTransportLocked(target, state, dial)
+			transport := r.prepareAbandonedTransportReleaseLocked(target, state, dial)
 			r.mu.Unlock()
-			return peerConnectionLease{}, releaseAbandonedRegistryTransport(transport, err)
+			return peerConnectionLease{}, r.releaseAbandonedTransport(transport, err)
 		}
 		if leaseID := state.requests[requestKey]; leaseID != "" {
 			if lease, ok := state.leases[leaseID]; ok {
@@ -371,9 +555,9 @@ func (r *peerConnectionRegistry) waitForDialAndClaim(
 		}
 		lease, err := r.issueLeaseLocked(target, state, request, requestKey)
 		if err != nil {
-			transport := r.detachUnclaimedTransportLocked(target, state, dial)
+			transport := r.prepareAbandonedTransportReleaseLocked(target, state, dial)
 			r.mu.Unlock()
-			return peerConnectionLease{}, releaseAbandonedRegistryTransport(transport, err)
+			return peerConnectionLease{}, r.releaseAbandonedTransport(transport, err)
 		}
 		r.mu.Unlock()
 		return lease, nil
@@ -385,33 +569,54 @@ func (r *peerConnectionRegistry) waitForDialAndClaim(
 				dial.cancel()
 			}
 		}
-		transport := r.detachUnclaimedTransportLocked(target, state, dial)
+		transport := r.prepareAbandonedTransportReleaseLocked(target, state, dial)
 		r.mu.Unlock()
-		return peerConnectionLease{}, releaseAbandonedRegistryTransport(transport, ctx.Err())
+		return peerConnectionLease{}, r.releaseAbandonedTransport(transport, ctx.Err())
 	}
 }
 
-func (r *peerConnectionRegistry) detachUnclaimedTransportLocked(
+type abandonedRegistryTransport struct {
+	target    peer.ID
+	state     *peerConnectionRegistryPeer
+	transport peerConnectionTransportLease
+	closing   chan struct{}
+}
+
+func (r *peerConnectionRegistry) prepareAbandonedTransportReleaseLocked(
 	target peer.ID,
 	state *peerConnectionRegistryPeer,
 	dial *peerConnectionRegistryDial,
-) peerConnectionTransportLease {
+) *abandonedRegistryTransport {
 	if r.peers[target] != state || state.dialing != nil || dial.waiters != 0 ||
-		!state.connected || len(state.leases) != 0 || state.closing != nil {
+		!state.connected || state.transport == nil || len(state.leases) != 0 || state.closing != nil {
 		return nil
 	}
-	transport := state.transport
-	state.transport = nil
-	state.connected = false
-	delete(r.peers, target)
-	return transport
+	state.closing = make(chan struct{})
+	return &abandonedRegistryTransport{
+		target: target, state: state, transport: state.transport, closing: state.closing,
+	}
 }
 
-func releaseAbandonedRegistryTransport(transport peerConnectionTransportLease, cause error) error {
-	if transport == nil {
+func (r *peerConnectionRegistry) releaseAbandonedTransport(
+	abandoned *abandonedRegistryTransport,
+	cause error,
+) error {
+	if abandoned == nil || abandoned.transport == nil {
 		return cause
 	}
-	return errors.Join(cause, transport.release())
+	releaseErr := abandoned.transport.release()
+	r.mu.Lock()
+	if r.peers[abandoned.target] == abandoned.state && abandoned.state.closing == abandoned.closing {
+		abandoned.state.closing = nil
+		if releaseErr == nil {
+			abandoned.state.transport = nil
+			abandoned.state.connected = false
+			delete(r.peers, abandoned.target)
+		}
+		close(abandoned.closing)
+	}
+	r.mu.Unlock()
+	return errors.Join(cause, releaseErr)
 }
 
 func waitForRegistryChannel(ctx context.Context, done <-chan struct{}) error {

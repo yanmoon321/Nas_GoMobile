@@ -28,6 +28,7 @@ type identifyHostRuntime struct {
 	source         *identifyResolverSource
 	dhtSource      *dhtResolverSource
 	resolver       *peerResolver
+	registry       *peerConnectionRegistry
 	coordinator    *identifyNetworkChangeCoordinator
 	closeGate      chan struct{}
 
@@ -87,8 +88,23 @@ func newIdentifyHostRuntime(config identifyHostRuntimeConfig) (*identifyHostRunt
 		cleanup()
 		return nil, err
 	}
+	dialer, err := newHostPeerConnectionDialer(config.host)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &runtimePeerConnectionResolver{resolver: resolver},
+		dialer:   dialer,
+		now:      config.now,
+	})
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
 	coordinator, err := newIdentifyNetworkChangeCoordinator(rounds, resolver, config.hostInstanceID)
 	if err != nil {
+		_ = registry.close(context.Background())
 		cleanup()
 		return nil, err
 	}
@@ -103,6 +119,7 @@ func newIdentifyHostRuntime(config identifyHostRuntimeConfig) (*identifyHostRunt
 		source:         source,
 		dhtSource:      dhtSource,
 		resolver:       resolver,
+		registry:       registry,
 		coordinator:    coordinator,
 		closeGate:      closeGate,
 		drained:        drained,
@@ -116,6 +133,25 @@ func (r *identifyHostRuntime) resolve(ctx context.Context, target peer.ID) (peer
 	}
 	defer finish()
 	return r.resolver.resolve(ctx, target)
+}
+
+func (r *identifyHostRuntime) acquirePeerConnection(
+	ctx context.Context,
+	request peerConnectionAcquireRequest,
+) (peerConnectionLease, error) {
+	finish, err := r.beginOperation(ctx)
+	if err != nil {
+		return peerConnectionLease{}, err
+	}
+	defer finish()
+	return r.registry.acquire(ctx, request)
+}
+
+func (r *identifyHostRuntime) releasePeerConnection(leaseID string) error {
+	if r == nil || r.registry == nil {
+		return nil
+	}
+	return r.registry.release(leaseID)
 }
 
 func (r *identifyHostRuntime) networkChange(
@@ -143,7 +179,7 @@ func (r *identifyHostRuntime) isActive() bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return !r.closing && !r.closed
+	return !r.closing && !r.closed && r.registry != nil
 }
 
 func (r *identifyHostRuntime) close(ctx context.Context) error {
@@ -166,9 +202,16 @@ func (r *identifyHostRuntime) close(ctx context.Context) error {
 		return nil
 	}
 	r.closing = true
+	registry := r.registry
 	r.mu.Unlock()
+	if registry == nil {
+		return errPeerConnectionRegistryInvalid
+	}
 
 	if err := r.coordinator.stop(ctx); err != nil {
+		return err
+	}
+	if err := registry.close(ctx); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -195,6 +238,21 @@ func (r *identifyHostRuntime) close(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+type runtimePeerConnectionResolver struct {
+	resolver *peerResolver
+}
+
+func (r *runtimePeerConnectionResolver) resolve(ctx context.Context, target peer.ID) (resolvedDialSet, error) {
+	if r == nil || isNilResolverDependency(r.resolver) {
+		return resolvedDialSet{}, errPeerConnectionRegistryInvalid
+	}
+	resolution, err := r.resolver.resolve(ctx, target)
+	if err != nil {
+		return resolvedDialSet{}, err
+	}
+	return resolution.dialSet, nil
 }
 
 func (r *identifyHostRuntime) beginOperation(ctx context.Context) (func(), error) {

@@ -309,6 +309,323 @@ func TestPeerConnectionRegistryReleasesLateSuccessfulTransportAfterLastWaiterCan
 	t.Fatalf("late successful transport release count = %d, want 1", transport.releaseCount())
 }
 
+func TestPeerConnectionRegistryCloseRevokesLeasesAndReleasesSharedTransportOnce(t *testing.T) {
+	target := newTestPeerID(t)
+	transport := &fakeRegistryTransportLease{}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{
+			ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")},
+		}},
+		dialer: &fixedTransportRegistryDialer{transport: transport},
+		now:    time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "nas-close",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeMailbox, requestID: "mailbox-close",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if registry.hasLease(first.leaseID) || registry.hasLease(second.leaseID) {
+		t.Fatal("Registry Close retained revoked logical leases")
+	}
+	if transport.releaseCount() != 1 {
+		t.Fatalf("shared transport release count = %d, want 1", transport.releaseCount())
+	}
+	if _, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeApp, requestID: "after-close",
+	}); !errors.Is(err, errPeerConnectionRegistryClosed) {
+		t.Fatalf("acquire after Close = %v", err)
+	}
+	if err := registry.release(first.leaseID); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if transport.releaseCount() != 1 {
+		t.Fatalf("replayed Close/release retired transport %d times", transport.releaseCount())
+	}
+}
+
+func TestPeerConnectionRegistryCloseDeadlineRetriesLateSuccessfulDial(t *testing.T) {
+	target := newTestPeerID(t)
+	transport := &fakeRegistryTransportLease{}
+	dialer := &lateSuccessRegistryDialer{
+		started:   make(chan struct{}),
+		unblock:   make(chan struct{}),
+		transport: transport,
+	}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{
+			ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")},
+		}},
+		dialer: dialer,
+		now:    time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acquireResult := make(chan error, 1)
+	go func() {
+		_, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+			target: target, purpose: peerConnectionPurposeNAS, requestID: "late-close",
+		})
+		acquireResult <- err
+	}()
+	select {
+	case <-dialer.started:
+	case <-time.After(time.Second):
+		t.Fatal("Host dial did not start")
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := registry.close(closeCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first Close = %v, want deadline", err)
+	}
+	if _, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeMailbox, requestID: "closed-while-retrying",
+	}); !errors.Is(err, errPeerConnectionRegistryClosed) {
+		t.Fatalf("acquire while Close retry pending = %v", err)
+	}
+	close(dialer.unblock)
+	if err := registry.close(context.Background()); err != nil {
+		t.Fatalf("retry Close: %v", err)
+	}
+	if err := <-acquireResult; !errors.Is(err, errPeerConnectionRegistryClosed) {
+		t.Fatalf("inflight acquire after Close = %v", err)
+	}
+	if transport.releaseCount() != 1 {
+		t.Fatalf("late successful transport release count = %d, want 1", transport.releaseCount())
+	}
+}
+
+func TestPeerConnectionRegistryCloseWaitsForLateTransportReleaseCompletion(t *testing.T) {
+	target := newTestPeerID(t)
+	transport := &blockingRegistryTransportLease{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	dialer := &lateSuccessRegistryDialer{
+		started:   make(chan struct{}),
+		unblock:   make(chan struct{}),
+		transport: transport,
+	}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{
+			ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")},
+		}},
+		dialer: dialer,
+		now:    time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acquireResult := make(chan error, 1)
+	go func() {
+		_, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+			target: target, purpose: peerConnectionPurposeNAS, requestID: "blocked-late-release",
+		})
+		acquireResult <- err
+	}()
+	<-dialer.started
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- registry.close(context.Background()) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		registry.mu.Lock()
+		closing := registry.closed
+		registry.mu.Unlock()
+		if closing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Registry Close did not seal new acquires")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(dialer.unblock)
+	select {
+	case <-transport.started:
+	case <-time.After(time.Second):
+		t.Fatal("late transport release did not start")
+	}
+	select {
+	case err := <-closeResult:
+		t.Fatalf("Registry Close returned before transport release completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(transport.unblock)
+	if err := <-closeResult; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-acquireResult; !errors.Is(err, errPeerConnectionRegistryClosed) {
+		t.Fatalf("inflight acquire after Close = %v", err)
+	}
+}
+
+func TestPeerConnectionRegistryCloseRetriesTransportReleaseFailure(t *testing.T) {
+	target := newTestPeerID(t)
+	wantErr := errors.New("release failed")
+	transport := &flakyRegistryTransportLease{failures: 1, err: wantErr}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{
+			ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")},
+		}},
+		dialer: &fixedTransportRegistryDialer{transport: transport},
+		now:    time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "release-retry",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.close(context.Background()); !errors.Is(err, wantErr) {
+		t.Fatalf("first Close = %v, want release failure", err)
+	}
+	if err := registry.close(context.Background()); err != nil {
+		t.Fatalf("retry Close: %v", err)
+	}
+	if transport.releaseCount() != 2 {
+		t.Fatalf("transport release attempts = %d, want 2", transport.releaseCount())
+	}
+}
+
+func TestPeerConnectionRegistryCompletedDialCannotClaimLeaseAfterClose(t *testing.T) {
+	target := newTestPeerID(t)
+	transport := &fakeRegistryTransportLease{}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{ID: target}},
+		dialer:   &fakeRegistryDialer{},
+		now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &peerConnectionRegistryPeer{
+		connected: true,
+		transport: transport,
+		leases:    make(map[string]peerConnectionLease),
+		requests:  make(map[string]string),
+	}
+	dial := &peerConnectionRegistryDial{done: make(chan struct{}), waiters: 1}
+	close(dial.done)
+	registry.mu.Lock()
+	registry.closed = true
+	registry.peers[target] = state
+	registry.mu.Unlock()
+	request := peerConnectionAcquireRequest{target: target, purpose: peerConnectionPurposeNAS, requestID: "closed-claim"}
+	if _, err := registry.waitForDialAndClaim(context.Background(), target, state, dial, request, "nas\x00closed-claim"); !errors.Is(err, errPeerConnectionRegistryClosed) {
+		t.Fatalf("claim after Close = %v", err)
+	}
+	if registry.hasLease("closed-claim") {
+		t.Fatal("closed Registry issued a logical lease")
+	}
+	if transport.releaseCount() != 1 {
+		t.Fatalf("unclaimed completed transport release count = %d, want 1", transport.releaseCount())
+	}
+}
+
+func TestPeerConnectionRegistryCloseWaitsForClosedWaiterTransportRelease(t *testing.T) {
+	target := newTestPeerID(t)
+	transport := &blockingRegistryTransportLease{started: make(chan struct{}), unblock: make(chan struct{})}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{ID: target}},
+		dialer:   &fakeRegistryDialer{},
+		now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &peerConnectionRegistryPeer{
+		connected: true,
+		transport: transport,
+		leases:    make(map[string]peerConnectionLease),
+		requests:  make(map[string]string),
+	}
+	dial := &peerConnectionRegistryDial{done: make(chan struct{}), waiters: 1}
+	close(dial.done)
+	registry.mu.Lock()
+	registry.closed = true
+	registry.peers[target] = state
+	registry.mu.Unlock()
+	claimResult := make(chan error, 1)
+	go func() {
+		request := peerConnectionAcquireRequest{target: target, purpose: peerConnectionPurposeNAS, requestID: "closed-release"}
+		_, err := registry.waitForDialAndClaim(context.Background(), target, state, dial, request, "nas\x00closed-release")
+		claimResult <- err
+	}()
+	<-transport.started
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- registry.close(context.Background()) }()
+	select {
+	case err := <-closeResult:
+		t.Fatalf("Close returned before closed waiter release completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(transport.unblock)
+	if err := <-claimResult; !errors.Is(err, errPeerConnectionRegistryClosed) {
+		t.Fatalf("closed waiter result = %v", err)
+	}
+	if err := <-closeResult; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPeerConnectionRegistryReleaseFailureRetriesWithSameLeaseID(t *testing.T) {
+	target := newTestPeerID(t)
+	wantErr := errors.New("release failed")
+	transport := &flakyRegistryTransportLease{failures: 1, err: wantErr}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{
+			ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")},
+		}},
+		dialer: &fixedTransportRegistryDialer{transport: transport},
+		now:    time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "release-same-lease",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.release(lease.leaseID); !errors.Is(err, wantErr) {
+		t.Fatalf("first release = %v, want failure", err)
+	}
+	if registry.hasLease(lease.leaseID) {
+		t.Fatal("failed physical release kept logical lease active")
+	}
+	if err := registry.release(lease.leaseID); err != nil {
+		t.Fatalf("same leaseID release retry: %v", err)
+	}
+	if transport.releaseCount() != 2 {
+		t.Fatalf("transport release attempts = %d, want 2", transport.releaseCount())
+	}
+	if err := registry.release(lease.leaseID); err != nil {
+		t.Fatalf("completed release replay: %v", err)
+	}
+	if transport.releaseCount() != 2 {
+		t.Fatalf("completed release replay retried transport %d times", transport.releaseCount())
+	}
+}
+
 func waitForRegistryDialWaiters(t *testing.T, registry *peerConnectionRegistry, target peer.ID, want int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -393,6 +710,14 @@ type lateSuccessRegistryDialer struct {
 	start     sync.Once
 }
 
+type fixedTransportRegistryDialer struct {
+	transport peerConnectionTransportLease
+}
+
+func (d *fixedTransportRegistryDialer) connect(_ context.Context, _ resolvedDialSet) (peerConnectionTransportLease, error) {
+	return d.transport, nil
+}
+
 func (d *lateSuccessRegistryDialer) connect(_ context.Context, _ resolvedDialSet) (peerConnectionTransportLease, error) {
 	d.start.Do(func() { close(d.started) })
 	<-d.unblock
@@ -429,6 +754,42 @@ func (d *fakeRegistryDialer) lastDialSet() (resolvedDialSet, bool) {
 type fakeRegistryTransportLease struct {
 	mu       sync.Mutex
 	releases int
+}
+
+type flakyRegistryTransportLease struct {
+	mu       sync.Mutex
+	releases int
+	failures int
+	err      error
+}
+
+type blockingRegistryTransportLease struct {
+	started chan struct{}
+	unblock chan struct{}
+	once    sync.Once
+}
+
+func (l *blockingRegistryTransportLease) release() error {
+	l.once.Do(func() { close(l.started) })
+	<-l.unblock
+	return nil
+}
+
+func (l *flakyRegistryTransportLease) release() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.releases++
+	if l.failures > 0 {
+		l.failures--
+		return l.err
+	}
+	return nil
+}
+
+func (l *flakyRegistryTransportLease) releaseCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.releases
 }
 
 func (l *fakeRegistryTransportLease) release() error {
