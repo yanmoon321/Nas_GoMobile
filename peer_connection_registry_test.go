@@ -67,14 +67,14 @@ func TestPeerConnectionRegistryReusesOnePeerConnectionAcrossPurposes(t *testing.
 	if retainedRequest {
 		t.Fatal("released lease left a stale request-id mapping")
 	}
-	if dialer.closeCount() != 0 {
-		t.Fatalf("first release closed shared peer %d times", dialer.closeCount())
+	if dialer.transport.releaseCount() != 0 {
+		t.Fatalf("first release retired shared transport %d times", dialer.transport.releaseCount())
 	}
 	if err := registry.release(got[1].leaseID); err != nil {
 		t.Fatalf("release second lease: %v", err)
 	}
-	if dialer.closeCount() != 1 {
-		t.Fatalf("last release close count = %d, want 1", dialer.closeCount())
+	if dialer.transport.releaseCount() != 1 {
+		t.Fatalf("last release count = %d, want 1", dialer.transport.releaseCount())
 	}
 }
 
@@ -227,6 +227,30 @@ func TestPeerConnectionRegistryDropsExpiredCandidateBeforeDial(t *testing.T) {
 	}
 }
 
+func TestPeerConnectionRegistryReleasesOnlyDialerOwnedTransport(t *testing.T) {
+	target := newTestPeerID(t)
+	resolver := &fakeRegistryResolver{result: peer.AddrInfo{
+		ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")},
+	}}
+	dialer := &fakeRegistryDialer{transport: &fakeRegistryTransportLease{}}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{resolver: resolver, dialer: dialer, now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := registry.acquire(context.Background(), peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "owned-transport",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.release(lease.leaseID); err != nil {
+		t.Fatal(err)
+	}
+	if dialer.transport.releaseCount() != 1 {
+		t.Fatalf("owned transport release count = %d, want 1", dialer.transport.releaseCount())
+	}
+}
+
 func waitForRegistryDialWaiters(t *testing.T, registry *peerConnectionRegistry, target peer.ID, want int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -299,37 +323,27 @@ func (r *fakeRegistryResolver) callCount() int {
 type fakeRegistryDialer struct {
 	mu           sync.Mutex
 	calls        int
-	closes       int
 	dialedSet    resolvedDialSet
 	hasDialedSet bool
+	transport    *fakeRegistryTransportLease
 }
 
-func (d *fakeRegistryDialer) connect(_ context.Context, dialSet resolvedDialSet) error {
+func (d *fakeRegistryDialer) connect(_ context.Context, dialSet resolvedDialSet) (peerConnectionTransportLease, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls++
 	d.dialedSet = cloneRegistryDialSet(dialSet)
 	d.hasDialedSet = true
-	return nil
-}
-
-func (d *fakeRegistryDialer) close(peer.ID) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.closes++
-	return nil
+	if d.transport == nil {
+		d.transport = &fakeRegistryTransportLease{}
+	}
+	return d.transport, nil
 }
 
 func (d *fakeRegistryDialer) callCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.calls
-}
-
-func (d *fakeRegistryDialer) closeCount() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.closes
 }
 
 func (d *fakeRegistryDialer) lastDialSet() (resolvedDialSet, bool) {
@@ -339,4 +353,22 @@ func (d *fakeRegistryDialer) lastDialSet() (resolvedDialSet, bool) {
 		return resolvedDialSet{}, false
 	}
 	return cloneRegistryDialSet(d.dialedSet), true
+}
+
+type fakeRegistryTransportLease struct {
+	mu       sync.Mutex
+	releases int
+}
+
+func (l *fakeRegistryTransportLease) release() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.releases++
+	return nil
+}
+
+func (l *fakeRegistryTransportLease) releaseCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.releases
 }

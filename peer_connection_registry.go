@@ -52,8 +52,14 @@ type peerConnectionResolver interface {
 }
 
 type peerConnectionDialer interface {
-	connect(context.Context, resolvedDialSet) error
-	close(peer.ID) error
+	connect(context.Context, resolvedDialSet) (peerConnectionTransportLease, error)
+}
+
+// peerConnectionTransportLease is created by the Host-owned dialer. Its
+// release implementation may only retire the concrete transport it owns; a
+// Registry must never use a peer-wide ClosePeer operation for lease release.
+type peerConnectionTransportLease interface {
+	release() error
 }
 
 type peerConnectionRegistryConfig struct {
@@ -83,6 +89,7 @@ type peerConnectionRegistryPeer struct {
 	connected bool
 	dialing   *peerConnectionRegistryDial
 	closing   chan struct{}
+	transport peerConnectionTransportLease
 	leases    map[string]peerConnectionLease
 	requests  map[string]string
 }
@@ -209,9 +216,11 @@ func (r *peerConnectionRegistry) release(leaseID string) error {
 	}
 	state.closing = make(chan struct{})
 	closing := state.closing
+	transport := state.transport
+	state.transport = nil
 	r.mu.Unlock()
 
-	closeErr := r.dialer.close(target)
+	closeErr := transport.release()
 	r.mu.Lock()
 	if r.peers[target] == state {
 		state.connected = false
@@ -252,14 +261,21 @@ func (r *peerConnectionRegistry) runDial(ctx context.Context, target peer.ID, st
 	if err == nil {
 		dialSet, err = activeRegistryDialSet(dialSet, target, r.now())
 	}
+	var transport peerConnectionTransportLease
 	if err == nil {
-		err = r.dialer.connect(ctx, cloneRegistryDialSet(dialSet))
+		transport, err = r.dialer.connect(ctx, cloneRegistryDialSet(dialSet))
+		if err == nil && isNilResolverDependency(transport) {
+			err = errPeerConnectionRegistryInvalid
+		}
 	}
 	r.mu.Lock()
 	dial.err = err
 	if r.peers[target] == state && state.dialing == dial {
 		state.dialing = nil
 		state.connected = err == nil
+		if err == nil {
+			state.transport = transport
+		}
 		if err != nil && len(state.leases) == 0 && state.closing == nil {
 			delete(r.peers, target)
 		}
