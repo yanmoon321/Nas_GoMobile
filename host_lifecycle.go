@@ -68,6 +68,7 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	existingHostID := n.hostInstanceID
 	existingPort := n.tcpPort
 	existingRuntime := n.identifyRuntime
+	existingPrivateDHT := n.privateDHTRuntime
 	runtimeEnabled := n.peerResolverTombstoneStore != nil
 	existingHostStopping := n.hostStopping
 	nodeUnavailable := n.nodeDisposing || n.nodeDisposed
@@ -78,6 +79,9 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	infrastructure, explicitInfrastructure, err := n.peerInfrastructureSnapshotLocked()
 	if err != nil {
 		return nil, fmt.Errorf("加载 Peer 基础设施配置失败: %w", err)
+	}
+	if len(infrastructure.bootstrapPool) > 0 && !runtimeEnabled {
+		return nil, fmt.Errorf("BootstrapPool requires a configured PeerResolver store")
 	}
 	infrastructureMode := "legacy_fallback"
 	if explicitInfrastructure {
@@ -96,6 +100,10 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		}
 		if runtimeEnabled && existingRuntime == nil {
 			return nil, fmt.Errorf("running Host has no matching Identify runtime")
+		}
+		if runtimeEnabled && len(infrastructure.bootstrapPool) > 0 &&
+			!existingPrivateDHT.matches(existingHost, existingHostID, infrastructureFingerprint) {
+			return nil, fmt.Errorf("running Host has no matching private DHT runtime")
 		}
 		return &StartHostResult{
 			PeerID:                    existingHost.ID().String(),
@@ -256,6 +264,21 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		return nil, fmt.Errorf("创建主机失败: %v", err)
 	}
 	hostInstanceID := uuid.NewString()
+	var privateDHTRuntime *privateDHTClientRuntime
+	if n.peerResolverTombstoneStore != nil && len(infrastructure.bootstrapPool) > 0 {
+		privateDHTRuntime, err = newPrivateDHTClientRuntime(
+			hostCtx,
+			h,
+			infrastructure.bootstrapPool,
+			hostInstanceID,
+			infrastructureFingerprint,
+		)
+		if err != nil {
+			hostCancel()
+			_ = h.Close()
+			return nil, fmt.Errorf("创建私有 DHT 运行时失败: %w", err)
+		}
+	}
 	var identifyRuntime *identifyHostRuntime
 	if n.peerResolverTombstoneStore != nil {
 		identifyRuntime, err = newIdentifyHostRuntime(identifyHostRuntimeConfig{
@@ -264,8 +287,12 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 			tombstones:     n.peerResolverTombstoneStore,
 			now:            time.Now,
 			identifyTTL:    defaultHostIdentifyTTL,
+			dhtFinder:      privateDHTRuntime,
 		})
 		if err != nil {
+			if privateDHTRuntime != nil {
+				_ = privateDHTRuntime.close(context.Background())
+			}
 			hostCancel()
 			_ = h.Close()
 			return nil, fmt.Errorf("创建 Identify 运行时失败: %w", err)
@@ -273,10 +300,13 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	}
 
 	n.mu.Lock()
-	if n.h != nil || n.hostInstanceID != "" || n.identifyRuntime != nil {
+	if n.h != nil || n.hostInstanceID != "" || n.identifyRuntime != nil || n.privateDHTRuntime != nil {
 		n.mu.Unlock()
 		if identifyRuntime != nil {
 			_ = identifyRuntime.close(context.Background())
+		}
+		if privateDHTRuntime != nil {
+			_ = privateDHTRuntime.close(context.Background())
 		}
 		hostCancel()
 		_ = h.Close()
@@ -290,6 +320,7 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 	n.tcpPort = tcpPort
 	n.udpPort = udpPort
 	n.identifyRuntime = identifyRuntime
+	n.privateDHTRuntime = privateDHTRuntime
 	n.hostLifecycleEverStarted = true
 	n.activeInfrastructureMode = infrastructureMode
 	n.activeRelayCandidateCount = len(infrastructure.relayPool)
@@ -347,7 +378,15 @@ func (n *MobileNode) Stop() {
 // StopWithResult exposes lifecycle shutdown failure to platform bridges. A
 // failed call leaves the same Host/runtime published so the bridge can retry.
 func (n *MobileNode) StopWithResult() error {
-	return n.stopWithContext(context.Background())
+	n.mu.RLock()
+	timeout := n.lifecycleStopTimeout
+	n.mu.RUnlock()
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return n.stopWithContext(ctx)
 }
 
 func (n *MobileNode) stopWithContext(ctx context.Context) error {
@@ -364,14 +403,19 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 	fmt.Println("正在停止节点...")
 	n.mu.RLock()
 	runtime := n.identifyRuntime
+	privateDHTRuntime := n.privateDHTRuntime
 	hostInstanceID := n.hostInstanceID
 	runtimeEnabled := n.peerResolverTombstoneStore != nil
+	bootstrapCandidateCount := n.activeBootstrapCandidateCount
 	n.mu.RUnlock()
 	if runtimeEnabled && runtime == nil && hostInstanceID != "" {
 		return fmt.Errorf("configured Host has no Identify runtime")
 	}
+	if runtimeEnabled && bootstrapCandidateCount > 0 && privateDHTRuntime == nil && hostInstanceID != "" {
+		return fmt.Errorf("configured Host has no private DHT runtime")
+	}
 	n.mu.Lock()
-	if n.identifyRuntime != runtime || n.hostInstanceID != hostInstanceID {
+	if n.identifyRuntime != runtime || n.privateDHTRuntime != privateDHTRuntime || n.hostInstanceID != hostInstanceID {
 		n.mu.Unlock()
 		return fmt.Errorf("Host lifecycle changed while beginning Stop")
 	}
@@ -383,6 +427,11 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 		}
 		if err := runtime.close(ctx); err != nil {
 			return fmt.Errorf("close Identify runtime: %w", err)
+		}
+	}
+	if privateDHTRuntime != nil {
+		if err := privateDHTRuntime.close(ctx); err != nil {
+			return fmt.Errorf("close private DHT runtime: %w", err)
 		}
 	}
 
@@ -435,7 +484,7 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 	// Publish the stopped state only after every retryable close operation has
 	// completed. Failures above retain the same stopping lifecycle for retry.
 	n.mu.Lock()
-	if n.h != h || n.hostInstanceID != hostInstanceID || n.identifyRuntime != runtime {
+	if n.h != h || n.hostInstanceID != hostInstanceID || n.identifyRuntime != runtime || n.privateDHTRuntime != privateDHTRuntime {
 		n.mu.Unlock()
 		return fmt.Errorf("Host lifecycle changed while stopping")
 	}
@@ -446,6 +495,7 @@ func (n *MobileNode) stopWithContextLocked(ctx context.Context) error {
 	n.hostInstanceID = ""
 	n.hostLifecycleToken = nil
 	n.identifyRuntime = nil
+	n.privateDHTRuntime = nil
 	n.hostStopping = false
 	n.activeInfrastructureMode = ""
 	n.activeRelayCandidateCount = 0

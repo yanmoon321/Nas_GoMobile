@@ -17,7 +17,7 @@ func (n *MobileNode) ConfigurePeerResolverStorePath(path string) error {
 	defer n.lifecycleMu.Unlock()
 
 	n.mu.RLock()
-	hostPublished := n.h != nil || n.hostInstanceID != "" || n.identifyRuntime != nil
+	hostPublished := n.h != nil || n.hostInstanceID != "" || n.identifyRuntime != nil || n.privateDHTRuntime != nil
 	nodeUnavailable := n.nodeDisposing || n.nodeDisposed
 	n.mu.RUnlock()
 	if nodeUnavailable {

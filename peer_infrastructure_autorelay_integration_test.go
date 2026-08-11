@@ -1,12 +1,14 @@
 package nasapp
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	dht "github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -35,9 +37,25 @@ func TestConfiguredStartHostMaintainsTwoReservationsAcrossRelayFailure(t *testin
 		t.Fatalf("create bootstrap: %v", err)
 	}
 	t.Cleanup(func() { _ = bootstrap.Close() })
-	bootstrapAddr := bootstrap.Network().ListenAddresses()[0].Encapsulate(
-		ma.StringCast("/p2p/" + bootstrap.ID().String()),
+	bootstrapDHT, err := dht.New(context.Background(), bootstrap,
+		dht.ProtocolPrefix(privateDHTProtocolPrefix),
+		dht.Mode(dht.ModeServer),
 	)
+	if err != nil {
+		t.Fatalf("create private DHT bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = bootstrapDHT.Close() })
+	var bootstrapAddr ma.Multiaddr
+	for _, address := range bootstrap.Network().ListenAddresses() {
+		if _, err := address.ValueForProtocol(ma.P_CIRCUIT); err == nil {
+			continue
+		}
+		bootstrapAddr = address.Encapsulate(ma.StringCast("/p2p/" + bootstrap.ID().String()))
+		break
+	}
+	if bootstrapAddr == nil {
+		t.Fatal("bootstrap Host has no direct listen address")
+	}
 
 	node := NewMobileNode()
 	t.Cleanup(func() {
@@ -45,6 +63,9 @@ func TestConfiguredStartHostMaintainsTwoReservationsAcrossRelayFailure(t *testin
 			t.Errorf("StopWithResult() error = %v", err)
 		}
 	})
+	if err := node.ConfigurePeerResolverStorePath(t.TempDir() + "/peer-tombstones.json"); err != nil {
+		t.Fatalf("ConfigurePeerResolverStorePath() error = %v", err)
+	}
 	if err := node.ConfigurePeerInfrastructure(
 		peerAddressJSON(t, configuredAddresses...),
 		peerAddressJSON(t, bootstrapAddr.String()),
@@ -75,8 +96,19 @@ func TestConfiguredStartHostMaintainsTwoReservationsAcrossRelayFailure(t *testin
 	}
 
 	initial := waitForRelaySet(t, clientHost, 2, 15*time.Second)
-	if got := clientHost.Network().Connectedness(bootstrap.ID()); got != network.NotConnected {
-		t.Fatalf("stored bootstrap was dialed before a DHT owner existed: %s", got)
+	node.mu.RLock()
+	privateDHTRuntime := node.privateDHTRuntime
+	node.mu.RUnlock()
+	if privateDHTRuntime == nil {
+		t.Fatal("configured BootstrapPool has no private DHT owner")
+	}
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer readyCancel()
+	if err := privateDHTRuntime.waitReady(readyCtx); err != nil {
+		t.Fatalf("private DHT bootstrap did not become ready: %v", err)
+	}
+	if got := clientHost.Network().Connectedness(bootstrap.ID()); got != network.Connected {
+		t.Fatalf("private DHT owner did not connect stored bootstrap: %s", got)
 	}
 	failedRelay := initial[0]
 	for _, relay := range relays {
@@ -118,13 +150,19 @@ func TestConfiguredStartHostMaintainsTwoReservationsAcrossRelayFailure(t *testin
 	}
 	node.mu.RLock()
 	restartedHost := node.h
+	restartedPrivateDHT := node.privateDHTRuntime
 	node.mu.RUnlock()
-	if restartedHost == nil {
-		t.Fatal("restarted Host was not published")
+	if restartedHost == nil || restartedPrivateDHT == nil {
+		t.Fatal("restarted Host or private DHT runtime was not published")
 	}
 	waitForRelaySetExcluding(t, restartedHost, 2, failedRelay, 15*time.Second)
-	if got := restartedHost.Network().Connectedness(bootstrap.ID()); got != network.NotConnected {
-		t.Fatalf("stored bootstrap was dialed after Host restart: %s", got)
+	restartReadyCtx, restartReadyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer restartReadyCancel()
+	if err := restartedPrivateDHT.waitReady(restartReadyCtx); err != nil {
+		t.Fatalf("restarted private DHT did not become ready: %v", err)
+	}
+	if got := restartedHost.Network().Connectedness(bootstrap.ID()); got != network.Connected {
+		t.Fatalf("private DHT did not restore bootstrap after Host restart: %s", got)
 	}
 }
 

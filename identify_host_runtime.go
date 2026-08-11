@@ -16,6 +16,7 @@ type identifyHostRuntimeConfig struct {
 	now            func() time.Time
 	identifyTTL    time.Duration
 	sourceTimeout  time.Duration
+	dhtFinder      dhtProviderFinder
 }
 
 // identifyHostRuntime keeps every Identify resolver component bound to one
@@ -25,6 +26,7 @@ type identifyHostRuntime struct {
 	rounds         *identifyNetworkRoundState
 	client         *hostIdentifyFreshSnapshotClient
 	source         *identifyResolverSource
+	dhtSource      *dhtResolverSource
 	resolver       *peerResolver
 	coordinator    *identifyNetworkChangeCoordinator
 	closeGate      chan struct{}
@@ -65,9 +67,19 @@ func newIdentifyHostRuntime(config identifyHostRuntimeConfig) (*identifyHostRunt
 		cleanup()
 		return nil, err
 	}
+	sources := []peerResolverSource{source}
+	var dhtSource *dhtResolverSource
+	if !isNilResolverDependency(config.dhtFinder) {
+		dhtSource, err = newDHTResolverSource(config.dhtFinder, config.now, privateDHTRecordTTL)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		sources = append(sources, dhtSource)
+	}
 	resolver, err := newPeerResolver(peerResolverConfig{
 		tombstones:    config.tombstones,
-		sources:       []peerResolverSource{source},
+		sources:       sources,
 		now:           config.now,
 		sourceTimeout: config.sourceTimeout,
 	})
@@ -89,6 +101,7 @@ func newIdentifyHostRuntime(config identifyHostRuntimeConfig) (*identifyHostRunt
 		rounds:         rounds,
 		client:         client,
 		source:         source,
+		dhtSource:      dhtSource,
 		resolver:       resolver,
 		coordinator:    coordinator,
 		closeGate:      closeGate,

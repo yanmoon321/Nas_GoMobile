@@ -353,6 +353,7 @@ type MobileNode struct {
 	// configuration survives Stop so a later Host lifecycle keeps its authority
 	// watermark without sharing runtime state.
 	identifyRuntime                *identifyHostRuntime
+	privateDHTRuntime              *privateDHTClientRuntime
 	peerResolverTombstoneStore     *filePeerRecordTombstoneStore
 	peerResolverTombstoneStorePath string
 	// peerInfrastructure is immutable after its first accepted configuration
@@ -431,6 +432,7 @@ type MobileNode struct {
 	activeTargetAttemptID           string
 	activeTargetAttemptPeerID       string
 	directUpgradeBindings           map[peer.ID]directUpgradeAttemptBinding
+	lifecycleStopTimeout            time.Duration
 }
 
 func (n *MobileNode) bindDirectUpgradeLocked(
@@ -860,14 +862,15 @@ func NewMobileNode() *MobileNode {
 	ctx, cancel := context.WithCancel(context.Background())
 	pathEventCtx, pathEventCancel := context.WithCancel(context.Background())
 	node := &MobileNode{
-		ctx:                ctx,
-		cancel:             cancel,
-		relayReconnectGate: newRelayReconnectGate(relayReconnectCooldown),
-		pathEventEpoch:     pathEventEpochCounter.Add(1),
-		pathEventQueue:     make(chan queuedPathEvent, pathEventQueueCapacity),
-		pathEventCtx:       pathEventCtx,
-		pathEventCancel:    pathEventCancel,
-		pathEventDone:      make(chan struct{}),
+		ctx:                  ctx,
+		cancel:               cancel,
+		relayReconnectGate:   newRelayReconnectGate(relayReconnectCooldown),
+		pathEventEpoch:       pathEventEpochCounter.Add(1),
+		pathEventQueue:       make(chan queuedPathEvent, pathEventQueueCapacity),
+		pathEventCtx:         pathEventCtx,
+		pathEventCancel:      pathEventCancel,
+		pathEventDone:        make(chan struct{}),
+		lifecycleStopTimeout: 10 * time.Second,
 	}
 	go node.runPathEventDispatcher()
 	return node

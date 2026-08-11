@@ -67,7 +67,7 @@ func (n *MobileNode) ConfigurePeerInfrastructure(
 	n.lifecycleMu.Lock()
 	defer n.lifecycleMu.Unlock()
 	n.mu.RLock()
-	hostPublished := n.h != nil || n.hostInstanceID != "" || n.identifyRuntime != nil
+	hostPublished := n.h != nil || n.hostInstanceID != "" || n.identifyRuntime != nil || n.privateDHTRuntime != nil
 	hostLifecycleEverStarted := n.hostLifecycleEverStarted
 	nodeUnavailable := n.nodeDisposing || n.nodeDisposed
 	n.mu.RUnlock()
