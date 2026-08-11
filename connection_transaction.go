@@ -133,6 +133,30 @@ func (n *MobileNode) beginRelayAttemptForTransaction(
 	return attemptCtx, attemptID
 }
 
+// beginLegacyConnectionBoundaryLocked revokes v1-only attribution before a
+// current legacy transaction mutates relay or target state. The caller must
+// hold n.mu. Taking relayAttemptMu in the established n.mu -> relayAttemptMu
+// order makes the current-attempt check and revocation atomic with v1 command
+// acceptance.
+func (n *MobileNode) beginLegacyConnectionBoundaryLocked(attemptCtx context.Context, internalAttemptID uint64) error {
+	if err := attemptCtx.Err(); err != nil {
+		return err
+	}
+	n.relayAttemptMu.Lock()
+	defer n.relayAttemptMu.Unlock()
+	if n.relayAttemptID != internalAttemptID || n.relayAttemptTransactionID != "" {
+		return context.Canceled
+	}
+	if err := attemptCtx.Err(); err != nil {
+		return err
+	}
+	n.activeTargetAttemptID = ""
+	n.activeTargetAttemptPeerID = ""
+	n.directUpgradeAttributions = nil
+	n.directUpgradeBindings = nil
+	return nil
+}
+
 // runRelaySideEffectForAttempt makes acceptance of a replacement attempt and
 // a short destructive relay action mutually exclusive. Once attempt B has
 // been accepted, attempt A can no longer begin another relay mutation.

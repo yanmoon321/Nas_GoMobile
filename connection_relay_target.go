@@ -82,12 +82,17 @@ func (n *MobileNode) connectTargetViaRelay(attemptCtx context.Context, h host.Ho
 	if err := n.commitTargetPeerForAttempt(h, targetPeerID, relayAddrs, connectionAttemptID); err != nil {
 		return err
 	}
-	n.mu.Lock()
-	armed := n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) &&
-		n.armDirectUpgradeAttributionLocked(targetPeerID, connectionAttemptID)
-	n.mu.Unlock()
-	if !armed {
-		return context.Canceled
+	// Direct-upgrade attribution belongs to the v1 transaction contract. The
+	// retained legacy ABI has no transaction ID and must not be rejected merely
+	// because it cannot create a v1 attribution record.
+	if strings.TrimSpace(connectionAttemptID) != "" {
+		n.mu.Lock()
+		armed := n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) &&
+			n.armDirectUpgradeAttributionLocked(targetPeerID, connectionAttemptID)
+		n.mu.Unlock()
+		if !armed {
+			return context.Canceled
+		}
 	}
 
 	targetDialErr := connectTargetWithAddrs(attemptCtx, h, trace, "目标写入后", targetPeerID, relayAddrs, 10*time.Second)

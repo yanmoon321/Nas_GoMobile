@@ -57,6 +57,13 @@ func (n *MobileNode) doConnectWithAttempt(relayAddr string, nasPeerID string, fo
 	}
 
 	n.mu.Lock()
+	if strings.TrimSpace(connectionAttemptID) == "" {
+		if err := n.beginLegacyConnectionBoundaryLocked(attemptCtx, internalAttemptID); err != nil {
+			n.mu.Unlock()
+			n.connectMu.Unlock()
+			return false, err
+		}
+	}
 	trace := n.nextConnectTraceLocked()
 	h := n.h
 	hostInstanceID := n.hostInstanceID

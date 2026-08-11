@@ -2974,6 +2974,169 @@ func TestConnectTargetViaRelayRejectsSupersededInternalAttemptBeforeTargetMutati
 	}
 }
 
+func TestConnectTargetViaRelayLegacyAttemptDoesNotRequireV1UpgradeAttribution(t *testing.T) {
+	clientHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("new client host: %v", err)
+	}
+	defer clientHost.Close()
+	targetHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("new target host: %v", err)
+	}
+	defer targetHost.Close()
+	relayHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("new relay host: %v", err)
+	}
+	defer relayHost.Close()
+	if err := clientHost.Connect(context.Background(), peer.AddrInfo{
+		ID: targetHost.ID(), Addrs: targetHost.Addrs(),
+	}); err != nil {
+		t.Fatalf("connect existing target: %v", err)
+	}
+
+	node := NewMobileNode()
+	defer node.cancel()
+	node.mu.Lock()
+	node.h = clientHost
+	node.resetTransportContractForNewHostLocked()
+	node.mu.Unlock()
+	attemptCtx, internalAttemptID := node.beginRelayAttempt()
+	defer node.finishRelayAttempt(internalAttemptID)
+
+	err = node.connectTargetViaRelay(
+		attemptCtx,
+		clientHost,
+		"legacy-test",
+		peer.AddrInfo{ID: relayHost.ID(), Addrs: relayHost.Addrs()},
+		targetHost.ID(),
+		false,
+		"",
+		internalAttemptID,
+	)
+	if err != nil {
+		t.Fatalf("legacy target connect: %v", err)
+	}
+	node.mu.RLock()
+	defer node.mu.RUnlock()
+	if node.targetPeer.ID != targetHost.ID() {
+		t.Fatalf("legacy target = %s, want %s", node.targetPeer.ID, targetHost.ID())
+	}
+	if len(node.directUpgradeAttributions) != 0 {
+		t.Fatal("legacy attempt created v1 direct-upgrade attribution")
+	}
+}
+
+func TestConnectToRelayLegacyAttemptRevokesStaleV1UpgradeAttribution(t *testing.T) {
+	clientHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("new client host: %v", err)
+	}
+	defer clientHost.Close()
+	targetHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("new target host: %v", err)
+	}
+	defer targetHost.Close()
+	relayHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("new relay host: %v", err)
+	}
+	defer relayHost.Close()
+	if err := clientHost.Connect(context.Background(), peer.AddrInfo{
+		ID: targetHost.ID(), Addrs: targetHost.Addrs(),
+	}); err != nil {
+		t.Fatalf("connect existing target: %v", err)
+	}
+
+	node := NewMobileNode()
+	defer node.cancel()
+	node.mu.Lock()
+	node.h = clientHost
+	node.resetTransportContractForNewHostLocked()
+	binding := directUpgradeAttemptBinding{
+		hostInstanceID:      node.hostInstanceID,
+		connectionAttemptID: "stale-v1-attempt",
+		targetPeerID:        targetHost.ID().String(),
+	}
+	node.activeTargetAttemptID = binding.connectionAttemptID
+	node.activeTargetAttemptPeerID = binding.targetPeerID
+	node.directUpgradeAttributions = map[peer.ID]directUpgradeAttemptBinding{
+		targetHost.ID(): binding,
+	}
+	node.directUpgradeBindings = map[peer.ID]directUpgradeAttemptBinding{
+		targetHost.ID(): binding,
+	}
+	node.mu.Unlock()
+
+	relayAddr := fmt.Sprintf("%s/p2p/%s", relayHost.Addrs()[0], relayHost.ID())
+	ok, err := node.ConnectToRelay(relayAddr, targetHost.ID().String())
+	if err != nil {
+		t.Fatalf("legacy ConnectToRelay: %v", err)
+	}
+	if !ok {
+		t.Fatal("legacy ConnectToRelay returned ok=false")
+	}
+
+	node.mu.RLock()
+	defer node.mu.RUnlock()
+	if node.activeTargetAttemptID != "" || node.activeTargetAttemptPeerID != "" {
+		t.Fatalf(
+			"legacy attempt retained stale v1 identity: attempt=%q target=%q",
+			node.activeTargetAttemptID,
+			node.activeTargetAttemptPeerID,
+		)
+	}
+	if len(node.directUpgradeAttributions) != 0 || len(node.directUpgradeBindings) != 0 {
+		t.Fatalf(
+			"legacy attempt retained stale v1 upgrade state: attributions=%d bindings=%d",
+			len(node.directUpgradeAttributions),
+			len(node.directUpgradeBindings),
+		)
+	}
+}
+
+func TestSupersededLegacyBoundaryCannotRevokeReplacementV1Attempt(t *testing.T) {
+	node := NewMobileNode()
+	defer node.cancel()
+	legacyCtx, legacyInternalID := node.beginRelayAttempt()
+
+	node.mu.Lock()
+	node.hostInstanceID = "host-current"
+	node.activeTargetAttemptID = "replacement-v1"
+	node.activeTargetAttemptPeerID = "target-current"
+	binding := directUpgradeAttemptBinding{
+		hostInstanceID:      node.hostInstanceID,
+		connectionAttemptID: node.activeTargetAttemptID,
+		targetPeerID:        node.activeTargetAttemptPeerID,
+	}
+	node.directUpgradeAttributions = map[peer.ID]directUpgradeAttemptBinding{
+		peer.ID("target-current"): binding,
+	}
+	_, replacementInternalID := node.beginRelayAttemptForTransaction(
+		binding.connectionAttemptID,
+		binding.targetPeerID,
+		binding.hostInstanceID,
+	)
+	err := node.beginLegacyConnectionBoundaryLocked(legacyCtx, legacyInternalID)
+	if !errors.Is(err, context.Canceled) {
+		node.mu.Unlock()
+		t.Fatalf("superseded legacy boundary error = %v, want context.Canceled", err)
+	}
+	if node.activeTargetAttemptID != binding.connectionAttemptID ||
+		node.activeTargetAttemptPeerID != binding.targetPeerID {
+		node.mu.Unlock()
+		t.Fatal("superseded legacy boundary cleared replacement v1 identity")
+	}
+	if got := node.directUpgradeAttributions[peer.ID("target-current")]; got != binding {
+		node.mu.Unlock()
+		t.Fatal("superseded legacy boundary cleared replacement v1 attribution")
+	}
+	node.mu.Unlock()
+	node.finishRelayAttempt(replacementInternalID)
+}
+
 func TestCancelledTargetDialDoesNotReinjectSupersededAddresses(t *testing.T) {
 	clientHost, err := libp2p.New(libp2p.NoListenAddrs)
 	if err != nil {
