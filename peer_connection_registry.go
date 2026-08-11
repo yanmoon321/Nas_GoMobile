@@ -1,0 +1,319 @@
+package nasapp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+)
+
+var (
+	errPeerConnectionRegistryInvalid  = errors.New("peer connection registry request is invalid")
+	errPeerConnectionRegistryCapacity = errors.New("peer connection registry capacity reached")
+	errPeerConnectionRegistryClosed   = errors.New("peer connection registry is closed")
+)
+
+const (
+	defaultPeerConnectionRegistryMaxPeers    = 64
+	defaultPeerConnectionRegistryDialTimeout = 10 * time.Second
+)
+
+type peerConnectionPurpose string
+
+const (
+	peerConnectionPurposeNAS       peerConnectionPurpose = "nas"
+	peerConnectionPurposeMailbox   peerConnectionPurpose = "mailbox"
+	peerConnectionPurposeApp       peerConnectionPurpose = "app"
+	peerConnectionPurposeBootstrap peerConnectionPurpose = "bootstrap"
+)
+
+type peerConnectionAcquireRequest struct {
+	target    peer.ID
+	purpose   peerConnectionPurpose
+	requestID string
+}
+
+// peerConnectionLease is opaque to callers. leaseID is intentionally unique
+// for each active acquire lifetime and is the only accepted release key.
+type peerConnectionLease struct {
+	leaseID  string
+	target   peer.ID
+	purpose  peerConnectionPurpose
+	issuedAt time.Time
+}
+
+type peerConnectionResolver interface {
+	resolve(context.Context, peer.ID) (peer.AddrInfo, error)
+}
+
+type peerConnectionDialer interface {
+	connect(context.Context, peer.AddrInfo) error
+	close(peer.ID) error
+}
+
+type peerConnectionRegistryConfig struct {
+	resolver    peerConnectionResolver
+	dialer      peerConnectionDialer
+	now         func() time.Time
+	maxPeers    int
+	dialTimeout time.Duration
+}
+
+// peerConnectionRegistry is Host-owned by construction through its dialer.
+// It never owns Host lifecycle and emits no v1 transport/UI events.
+type peerConnectionRegistry struct {
+	resolver    peerConnectionResolver
+	dialer      peerConnectionDialer
+	now         func() time.Time
+	maxPeers    int
+	dialTimeout time.Duration
+
+	mu     sync.Mutex
+	closed bool
+	peers  map[peer.ID]*peerConnectionRegistryPeer
+	leases map[string]peer.ID
+}
+
+type peerConnectionRegistryPeer struct {
+	connected bool
+	dialing   *peerConnectionRegistryDial
+	closing   chan struct{}
+	leases    map[string]peerConnectionLease
+	requests  map[string]string
+}
+
+type peerConnectionRegistryDial struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	err     error
+}
+
+func newPeerConnectionRegistry(config peerConnectionRegistryConfig) (*peerConnectionRegistry, error) {
+	if isNilResolverDependency(config.resolver) || isNilResolverDependency(config.dialer) || config.now == nil {
+		return nil, errPeerConnectionRegistryInvalid
+	}
+	if config.maxPeers == 0 {
+		config.maxPeers = defaultPeerConnectionRegistryMaxPeers
+	}
+	if config.dialTimeout == 0 {
+		config.dialTimeout = defaultPeerConnectionRegistryDialTimeout
+	}
+	if config.maxPeers < 1 || config.dialTimeout <= 0 {
+		return nil, errPeerConnectionRegistryInvalid
+	}
+	return &peerConnectionRegistry{
+		resolver:    config.resolver,
+		dialer:      config.dialer,
+		now:         config.now,
+		maxPeers:    config.maxPeers,
+		dialTimeout: config.dialTimeout,
+		peers:       make(map[peer.ID]*peerConnectionRegistryPeer),
+		leases:      make(map[string]peer.ID),
+	}, nil
+}
+
+func (r *peerConnectionRegistry) acquire(ctx context.Context, request peerConnectionAcquireRequest) (peerConnectionLease, error) {
+	if r == nil || ctx == nil || request.requestID == "" || !isPeerConnectionPurpose(request.purpose) {
+		return peerConnectionLease{}, errPeerConnectionRegistryInvalid
+	}
+	if _, err := peer.IDFromBytes([]byte(request.target)); err != nil {
+		return peerConnectionLease{}, errPeerConnectionRegistryInvalid
+	}
+	requestKey := string(request.purpose) + "\x00" + request.requestID
+	for {
+		if err := ctx.Err(); err != nil {
+			return peerConnectionLease{}, err
+		}
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return peerConnectionLease{}, errPeerConnectionRegistryClosed
+		}
+		state := r.peers[request.target]
+		if state == nil {
+			if len(r.peers) >= r.maxPeers {
+				r.mu.Unlock()
+				return peerConnectionLease{}, errPeerConnectionRegistryCapacity
+			}
+			state = &peerConnectionRegistryPeer{
+				leases:   make(map[string]peerConnectionLease),
+				requests: make(map[string]string),
+			}
+			r.peers[request.target] = state
+		}
+		if leaseID := state.requests[requestKey]; leaseID != "" {
+			if lease, ok := state.leases[leaseID]; ok {
+				r.mu.Unlock()
+				return lease, nil
+			}
+			delete(state.requests, requestKey)
+		}
+		if state.closing != nil {
+			closing := state.closing
+			r.mu.Unlock()
+			if err := waitForRegistryChannel(ctx, closing); err != nil {
+				return peerConnectionLease{}, err
+			}
+			continue
+		}
+		if state.connected {
+			lease, err := r.issueLeaseLocked(request.target, state, request, requestKey)
+			r.mu.Unlock()
+			return lease, err
+		}
+		if state.dialing == nil {
+			dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.dialTimeout)
+			state.dialing = &peerConnectionRegistryDial{done: make(chan struct{}), cancel: cancel}
+			go r.runDial(dialCtx, request.target, state, state.dialing)
+		}
+		dial := state.dialing
+		dial.waiters++
+		r.mu.Unlock()
+		if err := r.waitForDial(ctx, request.target, state, dial); err != nil {
+			return peerConnectionLease{}, err
+		}
+	}
+}
+
+func (r *peerConnectionRegistry) release(leaseID string) error {
+	if r == nil || leaseID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	target, ok := r.leases[leaseID]
+	if !ok {
+		r.mu.Unlock()
+		return nil
+	}
+	state := r.peers[target]
+	if state == nil {
+		delete(r.leases, leaseID)
+		r.mu.Unlock()
+		return nil
+	}
+	requestKey := leaseRequestKey(state, leaseID)
+	delete(state.leases, leaseID)
+	if requestKey != "" {
+		delete(state.requests, requestKey)
+	}
+	delete(r.leases, leaseID)
+	if len(state.leases) > 0 || state.dialing != nil || state.closing != nil {
+		r.mu.Unlock()
+		return nil
+	}
+	state.closing = make(chan struct{})
+	closing := state.closing
+	r.mu.Unlock()
+
+	closeErr := r.dialer.close(target)
+	r.mu.Lock()
+	if r.peers[target] == state {
+		state.connected = false
+		state.closing = nil
+		if len(state.leases) == 0 && state.dialing == nil {
+			delete(r.peers, target)
+		}
+	}
+	close(closing)
+	r.mu.Unlock()
+	return closeErr
+}
+
+func (r *peerConnectionRegistry) hasLease(leaseID string) bool {
+	if r == nil || leaseID == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.leases[leaseID]
+	return ok
+}
+
+func (r *peerConnectionRegistry) issueLeaseLocked(target peer.ID, state *peerConnectionRegistryPeer, request peerConnectionAcquireRequest, requestKey string) (peerConnectionLease, error) {
+	leaseID, err := newPeerConnectionLeaseID()
+	if err != nil {
+		return peerConnectionLease{}, err
+	}
+	lease := peerConnectionLease{leaseID: leaseID, target: target, purpose: request.purpose, issuedAt: r.now().UTC()}
+	state.leases[leaseID] = lease
+	state.requests[requestKey] = leaseID
+	r.leases[leaseID] = target
+	return lease, nil
+}
+
+func (r *peerConnectionRegistry) runDial(ctx context.Context, target peer.ID, state *peerConnectionRegistryPeer, dial *peerConnectionRegistryDial) {
+	addrInfo, err := r.resolver.resolve(ctx, target)
+	if err == nil && addrInfo.ID != target {
+		err = errResolvedPeerRecordPeerMismatch
+	}
+	if err == nil {
+		err = r.dialer.connect(ctx, addrInfo)
+	}
+	r.mu.Lock()
+	dial.err = err
+	if r.peers[target] == state && state.dialing == dial {
+		state.dialing = nil
+		state.connected = err == nil
+		if err != nil && len(state.leases) == 0 && state.closing == nil {
+			delete(r.peers, target)
+		}
+	}
+	close(dial.done)
+	r.mu.Unlock()
+	dial.cancel()
+}
+
+func (r *peerConnectionRegistry) waitForDial(ctx context.Context, target peer.ID, state *peerConnectionRegistryPeer, dial *peerConnectionRegistryDial) error {
+	select {
+	case <-dial.done:
+		return dial.err
+	case <-ctx.Done():
+		r.mu.Lock()
+		if r.peers[target] == state && state.dialing == dial && dial.waiters > 0 {
+			dial.waiters--
+			if dial.waiters == 0 {
+				dial.cancel()
+			}
+		}
+		r.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func waitForRegistryChannel(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func isPeerConnectionPurpose(purpose peerConnectionPurpose) bool {
+	return purpose == peerConnectionPurposeNAS || purpose == peerConnectionPurposeMailbox ||
+		purpose == peerConnectionPurposeApp || purpose == peerConnectionPurposeBootstrap
+}
+
+func newPeerConnectionLeaseID() (string, error) {
+	var random [24]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(random[:]), nil
+}
+
+// request IDs are scoped to active leases. A released request is removed so a
+// retry receives a new lease ID; the old lease can never release the new one.
+func leaseRequestKey(state *peerConnectionRegistryPeer, leaseID string) string {
+	for requestKey, activeLeaseID := range state.requests {
+		if activeLeaseID == leaseID {
+			return requestKey
+		}
+	}
+	return ""
+}
