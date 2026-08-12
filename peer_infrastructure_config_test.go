@@ -388,6 +388,7 @@ func TestStartHostPassesDesiredReservationCountAfterStaticRelayPool(t *testing.T
 
 	foundDesired := false
 	foundMinCandidate := false
+	foundBackoff := false
 	ast.Inspect(file, func(node ast.Node) bool {
 		call, ok := node.(*ast.CallExpr)
 		if !ok || selectorName(call.Fun) != "EnableAutoRelayWithStaticRelays" || len(call.Args) < 2 {
@@ -407,6 +408,13 @@ func TestStartHostPassesDesiredReservationCountAfterStaticRelayPool(t *testing.T
 			case "WithMinCandidates":
 				literal, ok := optionCall.Args[0].(*ast.BasicLit)
 				foundMinCandidate = ok && literal.Value == "1"
+			case "WithBackoff":
+				backoff, ok := optionCall.Args[0].(*ast.BinaryExpr)
+				if !ok || backoff.Op != token.MUL {
+					continue
+				}
+				seconds, ok := backoff.X.(*ast.BasicLit)
+				foundBackoff = ok && seconds.Value == "30" && selectorName(backoff.Y) == "Second"
 			}
 		}
 		return false
@@ -416,6 +424,9 @@ func TestStartHostPassesDesiredReservationCountAfterStaticRelayPool(t *testing.T
 	}
 	if !foundMinCandidate {
 		t.Fatal("StartHost must not wait for every static relay before establishing the first reservation")
+	}
+	if !foundBackoff {
+		t.Fatal("StartHost must set autorelay.WithBackoff(30*time.Second) so a failed static relay can be retried without restarting the Host")
 	}
 }
 

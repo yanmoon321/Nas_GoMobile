@@ -177,6 +177,7 @@ func (n *MobileNode) StartHost(privKeyBytes []byte) (result *StartHostResult, er
 		libp2p.EnableAutoRelayWithStaticRelays(
 			infrastructure.relayPool,
 			autorelay.WithNumRelays(infrastructure.desiredRelayReservations),
+			autorelay.WithBackoff(30*time.Second),
 			// Static candidates are already trusted configuration. Waiting for
 			// every candidate would delay relay availability for three minutes
 			// whenever one configured relay is down during cold start.
