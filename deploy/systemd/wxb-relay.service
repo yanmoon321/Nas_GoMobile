@@ -1,0 +1,33 @@
+[Unit]
+Description=WXB libp2p Circuit Relay v2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=wxb-relay
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/wxb-relay -identity /var/lib/wxb-relay/identity.key -port 31003
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=4096
+TasksMax=128
+MemoryMax=512M
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
