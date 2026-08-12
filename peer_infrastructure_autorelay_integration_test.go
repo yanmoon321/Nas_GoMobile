@@ -2,6 +2,8 @@ package nasapp
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	circuitv2proto "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/proto"
 	ma "github.com/multiformats/go-multiaddr"
 )
@@ -164,6 +167,252 @@ func TestConfiguredStartHostMaintainsTwoReservationsAcrossRelayFailure(t *testin
 	if got := restartedHost.Network().Connectedness(bootstrap.ID()); got != network.Connected {
 		t.Fatalf("private DHT did not restore bootstrap after Host restart: %s", got)
 	}
+}
+
+func TestPeerConnectionAcquireDiscoversTargetByPeerIDThroughPrivateDHT(t *testing.T) {
+	relay := newPeerInfrastructureTestRelay(t)
+	relayAddr := firstDirectPeerAddress(t, relay)
+
+	bootstrap, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("create bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = bootstrap.Close() })
+	bootstrapDHT, err := dht.New(
+		context.Background(),
+		bootstrap,
+		dht.ProtocolPrefix(privateDHTProtocolPrefix),
+		dht.Mode(dht.ModeServer),
+	)
+	if err != nil {
+		t.Fatalf("create private DHT bootstrap: %v", err)
+	}
+	t.Cleanup(func() { _ = bootstrapDHT.Close() })
+	bootstrapAddr := firstDirectPeerAddress(t, bootstrap)
+
+	startNode := func(name string) (*MobileNode, *StartHostResult) {
+		t.Helper()
+		node := NewMobileNode()
+		t.Cleanup(func() {
+			if err := node.StopWithResult(); err != nil {
+				t.Errorf("stop %s node: %v", name, err)
+			}
+		})
+		if err := node.ConfigurePeerResolverStorePath(t.TempDir() + "/" + name + "-peer-tombstones.json"); err != nil {
+			t.Fatalf("configure %s resolver store: %v", name, err)
+		}
+		if err := node.ConfigurePeerInfrastructure(
+			peerAddressJSON(t, relayAddr.String()),
+			peerAddressJSON(t, bootstrapAddr.String()),
+			1,
+		); err != nil {
+			t.Fatalf("configure %s infrastructure: %v", name, err)
+		}
+		started, err := node.StartHost(nil)
+		if err != nil {
+			t.Fatalf("start %s node: %v", name, err)
+		}
+		return node, started
+	}
+
+	targetNode, targetStarted := startNode("target")
+	targetNode.mu.RLock()
+	targetHost := targetNode.h
+	targetDHT := targetNode.privateDHTRuntime
+	targetNode.mu.RUnlock()
+	if targetHost == nil || targetDHT == nil {
+		t.Fatal("target node has no Host or private DHT runtime")
+	}
+	waitForRelaySet(t, targetHost, 1, 10*time.Second)
+	publishCtx, publishCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer publishCancel()
+	if err := targetDHT.waitPublished(publishCtx); err != nil {
+		t.Fatalf("target did not publish itself: %v", err)
+	}
+	publicationBeforeRelayRefresh := targetDHT.publicationCount()
+	targetDHT.signalMaintenance()
+	waitForCondition(t, 10*time.Second, func() bool {
+		return targetDHT.publicationCount() > publicationBeforeRelayRefresh
+	}, "target DHT publication after relay reservation")
+
+	clientNode, _ := startNode("client")
+	clientNode.mu.RLock()
+	clientHost := clientNode.h
+	clientDHT := clientNode.privateDHTRuntime
+	clientRuntime := clientNode.identifyRuntime
+	clientNode.mu.RUnlock()
+	if clientHost == nil || clientDHT == nil || clientRuntime == nil {
+		t.Fatal("client node did not publish Host, resolver, and private DHT runtime")
+	}
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer readyCancel()
+	if err := clientDHT.waitReady(readyCtx); err != nil {
+		t.Fatalf("client private DHT did not become ready: %v", err)
+	}
+	targetID, err := peer.Decode(targetStarted.PeerID)
+	if err != nil {
+		t.Fatalf("decode target peer ID: %v", err)
+	}
+	if got := clientHost.Network().ConnsToPeer(targetID); len(got) != 0 {
+		t.Fatalf("client already connected to target before acquire: %d", len(got))
+	}
+	if got := clientHost.Peerstore().Addrs(targetID); len(got) != 0 {
+		t.Fatalf("client peerstore was pre-seeded with target addresses: %v", got)
+	}
+
+	type firstConnection struct {
+		limited bool
+		remote  string
+	}
+	firstTargetConnection := make(chan firstConnection, 1)
+	notifiee := &network.NotifyBundle{ConnectedF: func(_ network.Network, conn network.Conn) {
+		if conn.RemotePeer() != targetID {
+			return
+		}
+		select {
+		case firstTargetConnection <- firstConnection{
+			limited: conn.Stat().Limited,
+			remote:  conn.RemoteMultiaddr().String(),
+		}:
+		default:
+		}
+	}}
+	clientHost.Network().Notify(notifiee)
+	t.Cleanup(func() { clientHost.Network().StopNotify(notifiee) })
+
+	const businessProtocol protocol.ID = "/wxb/test/peer-id-only/1.0.0"
+	handlerResult := make(chan error, 1)
+	targetHost.SetStreamHandler(businessProtocol, func(stream network.Stream) {
+		defer stream.Close()
+		request := make([]byte, len("ping"))
+		if _, err := io.ReadFull(stream, request); err != nil {
+			handlerResult <- fmt.Errorf("read request: %w", err)
+			return
+		}
+		if string(request) != "ping" {
+			handlerResult <- fmt.Errorf("request = %q, want ping", request)
+			return
+		}
+		_, err := stream.Write([]byte("pong"))
+		handlerResult <- err
+	})
+	t.Cleanup(func() { targetHost.RemoveStreamHandler(businessProtocol) })
+
+	type acquireResult struct {
+		lease *PeerConnectionLeaseV1
+		err   error
+	}
+	result := make(chan acquireResult, 1)
+	go func() {
+		lease, acquireErr := clientNode.AcquirePeerConnectionV1(
+			targetStarted.PeerID,
+			"mailbox",
+			"private-dht-peer-id-only",
+		)
+		result <- acquireResult{lease: lease, err: acquireErr}
+	}()
+	select {
+	case acquired := <-result:
+		if acquired.err != nil {
+			t.Fatalf("acquire target by PeerID: %v", acquired.err)
+		}
+		if acquired.lease == nil || acquired.lease.TargetPeerID != targetStarted.PeerID ||
+			acquired.lease.Purpose != "mailbox" || acquired.lease.LeaseID == "" {
+			t.Fatalf("PeerID-only acquire lease = %+v", acquired.lease)
+		}
+		released := false
+		defer func() {
+			if !released {
+				if err := clientNode.ReleasePeerConnectionV1(acquired.lease.LeaseID); err != nil {
+					t.Errorf("cleanup PeerID-only lease: %v", err)
+				}
+			}
+		}()
+		select {
+		case first := <-firstTargetConnection:
+			if !first.limited || !strings.Contains(first.remote, "/p2p-circuit") {
+				t.Fatalf("first target connection = limited %t, remote %s; want limited relay circuit", first.limited, first.remote)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("did not observe first target connection")
+		}
+		if got := clientHost.Network().Connectedness(targetID); got != network.Connected && got != network.Limited {
+			t.Fatalf("PeerID-only acquire target connectedness = %s, want Connected or Limited", got)
+		}
+		resolutionCtx, resolutionCancel := context.WithTimeout(context.Background(), time.Second)
+		resolution, resolveErr := clientRuntime.resolve(resolutionCtx, targetID)
+		resolutionCancel()
+		if resolveErr != nil {
+			t.Fatalf("inspect cached PeerID-only resolution: %v", resolveErr)
+		}
+		if !resolution.cacheHit || len(resolution.dialSet.candidates) == 0 {
+			t.Fatalf("PeerID-only resolution = cacheHit %t, candidates %d", resolution.cacheHit, len(resolution.dialSet.candidates))
+		}
+		for _, candidate := range resolution.dialSet.candidates {
+			if candidate.source != peerAddressSourceDHT {
+				t.Fatalf("PeerID-only candidate source = %s, want %s", candidate.source, peerAddressSourceDHT)
+			}
+		}
+		streamCtx, streamCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		stream, streamErr := clientHost.NewStream(
+			network.WithAllowLimitedConn(streamCtx, "peer-id-only-business-probe"),
+			targetID,
+			businessProtocol,
+		)
+		if streamErr != nil {
+			streamCancel()
+			t.Fatalf("open business stream after PeerID-only acquire: %v", streamErr)
+		}
+		streamConn := stream.Conn()
+		if !streamConn.Stat().Limited {
+			_ = stream.Close()
+			streamCancel()
+			t.Fatalf("business stream connection is not limited: %s", streamConn.RemoteMultiaddr())
+		}
+		if _, circuitErr := streamConn.RemoteMultiaddr().ValueForProtocol(ma.P_CIRCUIT); circuitErr != nil {
+			_ = stream.Close()
+			streamCancel()
+			t.Fatalf("business stream connection is not a relay circuit: %s", streamConn.RemoteMultiaddr())
+		}
+		if _, streamErr = stream.Write([]byte("ping")); streamErr == nil {
+			response := make([]byte, len("pong"))
+			_, streamErr = io.ReadFull(stream, response)
+			if streamErr == nil && string(response) != "pong" {
+				streamErr = fmt.Errorf("response = %q, want pong", response)
+			}
+		}
+		_ = stream.Close()
+		streamCancel()
+		if streamErr != nil {
+			t.Fatalf("business stream after PeerID-only acquire: %v", streamErr)
+		}
+		select {
+		case handlerErr := <-handlerResult:
+			if handlerErr != nil {
+				t.Fatalf("target business handler: %v", handlerErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("target business handler did not complete")
+		}
+		if err := clientNode.ReleasePeerConnectionV1(acquired.lease.LeaseID); err != nil {
+			t.Fatalf("release PeerID-only lease: %v", err)
+		}
+		released = true
+	case <-time.After(15 * time.Second):
+		t.Fatal("PeerID-only acquire did not finish")
+	}
+}
+
+func firstDirectPeerAddress(t *testing.T, value host.Host) ma.Multiaddr {
+	t.Helper()
+	for _, address := range value.Network().ListenAddresses() {
+		if _, err := address.ValueForProtocol(ma.P_CIRCUIT); err == nil {
+			continue
+		}
+		return address.Encapsulate(ma.StringCast("/p2p/" + value.ID().String()))
+	}
+	t.Fatalf("Host %s has no direct listen address", value.ID())
+	return nil
 }
 
 func newPeerInfrastructureTestRelay(t *testing.T) host.Host {
