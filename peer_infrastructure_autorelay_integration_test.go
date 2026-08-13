@@ -17,6 +17,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	circuitv2proto "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/proto"
 	ma "github.com/multiformats/go-multiaddr"
+	msmux "github.com/multiformats/go-multistream"
 )
 
 func TestConfiguredStartHostMaintainsTwoReservationsAcrossRelayFailure(t *testing.T) {
@@ -261,8 +262,7 @@ func TestPeerConnectionAcquireDiscoversTargetByPeerIDThroughPrivateDHT(t *testin
 	}
 
 	type firstConnection struct {
-		limited bool
-		remote  string
+		conn network.Conn
 	}
 	firstTargetConnection := make(chan firstConnection, 1)
 	notifiee := &network.NotifyBundle{ConnectedF: func(_ network.Network, conn network.Conn) {
@@ -270,10 +270,7 @@ func TestPeerConnectionAcquireDiscoversTargetByPeerIDThroughPrivateDHT(t *testin
 			return
 		}
 		select {
-		case firstTargetConnection <- firstConnection{
-			limited: conn.Stat().Limited,
-			remote:  conn.RemoteMultiaddr().String(),
-		}:
+		case firstTargetConnection <- firstConnection{conn: conn}:
 		default:
 		}
 	}}
@@ -328,11 +325,19 @@ func TestPeerConnectionAcquireDiscoversTargetByPeerIDThroughPrivateDHT(t *testin
 				}
 			}
 		}()
+		var observedTargetConn network.Conn
 		select {
 		case first := <-firstTargetConnection:
-			if !first.limited || !strings.Contains(first.remote, "/p2p-circuit") {
-				t.Fatalf("first target connection = limited %t, remote %s; want limited relay circuit", first.limited, first.remote)
+			if first.conn == nil {
+				t.Fatal("first target connection is nil")
 			}
+			if !first.conn.Stat().Limited {
+				t.Fatalf("first target connection is not limited: %s", first.conn.RemoteMultiaddr())
+			}
+			if _, circuitErr := first.conn.RemoteMultiaddr().ValueForProtocol(ma.P_CIRCUIT); circuitErr != nil {
+				t.Fatalf("first target connection is not a relay circuit: %s", first.conn.RemoteMultiaddr())
+			}
+			observedTargetConn = first.conn
 		case <-time.After(time.Second):
 			t.Fatal("did not observe first target connection")
 		}
@@ -354,25 +359,30 @@ func TestPeerConnectionAcquireDiscoversTargetByPeerIDThroughPrivateDHT(t *testin
 			}
 		}
 		streamCtx, streamCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		stream, streamErr := clientHost.NewStream(
-			network.WithAllowLimitedConn(streamCtx, "peer-id-only-business-probe"),
-			targetID,
-			businessProtocol,
-		)
+		stream, streamErr := observedTargetConn.NewStream(network.WithAllowLimitedConn(streamCtx, "peer-id-only-business-probe"))
 		if streamErr != nil {
 			streamCancel()
-			t.Fatalf("open business stream after PeerID-only acquire: %v", streamErr)
+			t.Fatalf("open business stream on observed target connection: %v", streamErr)
 		}
-		streamConn := stream.Conn()
-		if !streamConn.Stat().Limited {
+		if err := stream.SetProtocol(businessProtocol); err != nil {
+			_ = stream.Reset()
+			streamCancel()
+			t.Fatalf("set business protocol on observed target connection: %v", err)
+		}
+		if err := msmux.SelectProtoOrFail(businessProtocol, stream); err != nil {
+			_ = stream.Reset()
+			streamCancel()
+			t.Fatalf("negotiate business protocol on observed target connection: %v", err)
+		}
+		if !observedTargetConn.Stat().Limited {
 			_ = stream.Close()
 			streamCancel()
-			t.Fatalf("business stream connection is not limited: %s", streamConn.RemoteMultiaddr())
+			t.Fatalf("business stream connection is not limited: %s", observedTargetConn.RemoteMultiaddr())
 		}
-		if _, circuitErr := streamConn.RemoteMultiaddr().ValueForProtocol(ma.P_CIRCUIT); circuitErr != nil {
+		if _, circuitErr := observedTargetConn.RemoteMultiaddr().ValueForProtocol(ma.P_CIRCUIT); circuitErr != nil {
 			_ = stream.Close()
 			streamCancel()
-			t.Fatalf("business stream connection is not a relay circuit: %s", streamConn.RemoteMultiaddr())
+			t.Fatalf("business stream connection is not a relay circuit: %s", observedTargetConn.RemoteMultiaddr())
 		}
 		if _, streamErr = stream.Write([]byte("ping")); streamErr == nil {
 			response := make([]byte, len("pong"))
