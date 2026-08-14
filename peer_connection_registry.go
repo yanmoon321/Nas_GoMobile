@@ -73,6 +73,12 @@ type peerConnectionTransportLease interface {
 	release() error
 }
 
+type peerConnectionRedialableTransport interface {
+	peerConnectionTransportLease
+	isHealthy() bool
+	redial(context.Context, resolvedDialSet) error
+}
+
 type peerConnectionRegistryConfig struct {
 	resolver           peerConnectionResolver
 	dialer             peerConnectionDialer
@@ -246,9 +252,13 @@ func (r *peerConnectionRegistry) acquire(ctx context.Context, request peerConnec
 			return peerConnectionLease{}, errPeerConnectionReleasePending
 		}
 		if state.connected {
-			lease, err := r.issueLeaseLocked(request.target, state, request, requestKey)
-			r.mu.Unlock()
-			return lease, err
+			if redialer, ok := state.transport.(peerConnectionRedialableTransport); ok && !redialer.isHealthy() {
+				state.connected = false
+			} else {
+				lease, err := r.issueLeaseLocked(request.target, state, request, requestKey)
+				r.mu.Unlock()
+				return lease, err
+			}
 		}
 		if state.dialing == nil {
 			dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.dialTimeout)
@@ -590,11 +600,22 @@ func (r *peerConnectionRegistry) runDial(ctx context.Context, target peer.ID, st
 	if err == nil {
 		dialSet, err = activeRegistryDialSet(dialSet, target, r.now())
 	}
+	r.mu.Lock()
+	existingRedialer, isRedial := state.transport.(peerConnectionRedialableTransport)
+	r.mu.Unlock()
+
 	var transport peerConnectionTransportLease
 	if err == nil {
-		transport, err = r.dialer.connect(ctx, cloneRegistryDialSet(dialSet))
-		if err == nil && isNilResolverDependency(transport) {
-			err = errPeerConnectionRegistryInvalid
+		if isRedial {
+			err = existingRedialer.redial(ctx, cloneRegistryDialSet(dialSet))
+			if err == nil {
+				transport = existingRedialer
+			}
+		} else {
+			transport, err = r.dialer.connect(ctx, cloneRegistryDialSet(dialSet))
+			if err == nil && isNilResolverDependency(transport) {
+				err = errPeerConnectionRegistryInvalid
+			}
 		}
 	}
 	var abandoned peerConnectionTransportLease
@@ -608,7 +629,8 @@ func (r *peerConnectionRegistry) runDial(ctx context.Context, target peer.ID, st
 		if r.closed {
 			dial.err = errPeerConnectionRegistryClosed
 		}
-		state.connected = !r.closed && err == nil && dial.waiters > 0
+		hasOwners := dial.waiters > 0 || len(state.leases) > 0
+		state.connected = !r.closed && err == nil && hasOwners
 		if state.connected {
 			state.transport = transport
 			abandoned = nil
@@ -749,7 +771,7 @@ func (r *peerConnectionRegistry) waitForDialAndClaim(
 		r.mu.Lock()
 		if r.peers[target] == state && dial.waiters > 0 {
 			dial.waiters--
-			if state.dialing == dial && dial.waiters == 0 {
+			if state.dialing == dial && dial.waiters == 0 && len(state.leases) == 0 {
 				dial.cancel()
 			}
 		}

@@ -804,3 +804,403 @@ func (l *fakeRegistryTransportLease) releaseCount() int {
 	defer l.mu.Unlock()
 	return l.releases
 }
+
+type healthSwitchableTransportLease struct {
+	mu           sync.Mutex
+	healthy      bool
+	redialCalls  int
+	releaseCalls int
+	redialErr    error
+}
+
+func (t *healthSwitchableTransportLease) isHealthy() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.healthy
+}
+
+func (t *healthSwitchableTransportLease) redial(_ context.Context, _ resolvedDialSet) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.redialCalls++
+	if t.redialErr != nil {
+		return t.redialErr
+	}
+	t.healthy = true
+	return nil
+}
+
+func (t *healthSwitchableTransportLease) release() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.releaseCalls++
+	return nil
+}
+
+func (t *healthSwitchableTransportLease) getRedialCalls() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.redialCalls
+}
+
+func (t *healthSwitchableTransportLease) getReleaseCalls() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.releaseCalls
+}
+
+func TestPeerConnectionRegistrySharesSingleflightRedialAcrossConcurrentWaiters(t *testing.T) {
+	target := newTestPeerID(t)
+	unblock := make(chan struct{})
+	resolver := &fakeRegistryResolver{
+		result:  peer.AddrInfo{ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")}},
+		unblock: unblock,
+	}
+	transport := &healthSwitchableTransportLease{healthy: true}
+	dialer := &fixedTransportRegistryDialer{transport: transport}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First acquire to establish transport
+	close(unblock)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = registry.acquire(ctx, peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "req-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark unhealthy and prepare blocked resolver for second round
+	transport.mu.Lock()
+	transport.healthy = false
+	transport.mu.Unlock()
+
+	unblock2 := make(chan struct{})
+	started2 := make(chan struct{})
+	resolver.mu.Lock()
+	resolver.unblock = unblock2
+	resolver.started = started2
+	resolver.start = sync.Once{}
+	resolver.mu.Unlock()
+
+	const concurrentCount = 5
+	leases := make(chan peerConnectionLease, concurrentCount)
+	errs := make(chan error, concurrentCount)
+	var wg sync.WaitGroup
+
+	for i := 0; i < concurrentCount; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			lease, err := registry.acquire(ctx, peerConnectionAcquireRequest{
+				target:    target,
+				purpose:   peerConnectionPurposeNAS,
+				requestID: "concurrent-req-" + string(rune('A'+idx)),
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			leases <- lease
+		}(i)
+	}
+
+	// Wait until singleflight dial starts
+	select {
+	case <-started2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for singleflight redial to start")
+	}
+
+	// Unblock resolver
+	close(unblock2)
+	wg.Wait()
+	close(leases)
+	close(errs)
+
+	for err := range errs {
+		t.Fatalf("concurrent acquire error: %v", err)
+	}
+	gotLeases := make(map[string]struct{})
+	for lease := range leases {
+		gotLeases[lease.leaseID] = struct{}{}
+	}
+	if len(gotLeases) != concurrentCount {
+		t.Fatalf("unique leases = %d, want %d", len(gotLeases), concurrentCount)
+	}
+	if resolver.callCount() != 2 {
+		t.Fatalf("resolver calls = %d, want exactly 2 (1 initial + 1 singleflight redial)", resolver.callCount())
+	}
+	if transport.getRedialCalls() != 1 {
+		t.Fatalf("redial calls = %d, want exactly 1", transport.getRedialCalls())
+	}
+}
+
+func TestPeerConnectionRegistryRedialFailurePreservesActiveLeasesAndTransport(t *testing.T) {
+	target := newTestPeerID(t)
+	resolver := &fakeRegistryResolver{result: peer.AddrInfo{
+		ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")},
+	}}
+	redialErr := errors.New("redial network failed")
+	transport := &healthSwitchableTransportLease{healthy: true}
+	dialer := &fixedTransportRegistryDialer{transport: transport}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Initial acquire
+	firstLease, err := registry.acquire(ctx, peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "req-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Mark unhealthy and set redial to fail
+	transport.mu.Lock()
+	transport.healthy = false
+	transport.redialErr = redialErr
+	transport.mu.Unlock()
+
+	// 3. Second acquire fails
+	_, err = registry.acquire(ctx, peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeMailbox, requestID: "req-2",
+	})
+	if !errors.Is(err, redialErr) {
+		t.Fatalf("acquire error = %v, want %v", err, redialErr)
+	}
+
+	// 4. Assert first lease and transport handle are preserved
+	if !registry.hasLease(firstLease.leaseID) {
+		t.Fatal("failed redial removed active first lease")
+	}
+	if transport.getReleaseCalls() != 0 {
+		t.Fatalf("failed redial released active transport %d times", transport.getReleaseCalls())
+	}
+
+	// 5. Subsequent release cleanly releases transport
+	if err := registry.release(firstLease.leaseID); err != nil {
+		t.Fatal(err)
+	}
+	if transport.getReleaseCalls() != 1 {
+		t.Fatalf("release calls = %d, want 1", transport.getReleaseCalls())
+	}
+}
+
+func TestPeerConnectionRegistryRedialSucceedsWhenWaiterCancelsWithActiveLease(t *testing.T) {
+	target := newTestPeerID(t)
+	unblock := make(chan struct{})
+	started := make(chan struct{})
+	resolver := &fakeRegistryResolver{
+		result: peer.AddrInfo{ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")}},
+	}
+	transport := &healthSwitchableTransportLease{healthy: true}
+	dialer := &fixedTransportRegistryDialer{transport: transport}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	firstLease, err := registry.acquire(ctx, peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "req-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	transport.mu.Lock()
+	transport.healthy = false
+	transport.mu.Unlock()
+
+	resolver.mu.Lock()
+	resolver.unblock = unblock
+	resolver.started = started
+	resolver.start = sync.Once{}
+	resolver.mu.Unlock()
+
+	cancelCtx, cancelAcquire := context.WithCancel(ctx)
+	acquireDone := make(chan error, 1)
+	go func() {
+		_, err := registry.acquire(cancelCtx, peerConnectionAcquireRequest{
+			target: target, purpose: peerConnectionPurposeMailbox, requestID: "req-2",
+		})
+		acquireDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for redial to start")
+	}
+
+	registry.mu.Lock()
+	state := registry.peers[target]
+	if state == nil || state.dialing == nil {
+		registry.mu.Unlock()
+		t.Fatal("state or dialing is nil")
+	}
+	dialDone := state.dialing.done
+	registry.mu.Unlock()
+
+	cancelAcquire()
+	err = <-acquireDone
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled acquire error = %v, want context.Canceled", err)
+	}
+
+	close(unblock)
+
+	select {
+	case <-dialDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for dial.done")
+	}
+
+	registry.mu.Lock()
+	state = registry.peers[target]
+	if state == nil || !state.connected {
+		registry.mu.Unlock()
+		t.Fatal("state is nil or state.connected is false after redial with active lease")
+	}
+	registry.mu.Unlock()
+
+	if transport.getReleaseCalls() != 0 {
+		t.Fatalf("transport releaseCalls = %d, want 0", transport.getReleaseCalls())
+	}
+	if !registry.hasLease(firstLease.leaseID) {
+		t.Fatal("registry lost active firstLease")
+	}
+
+	thirdLease, err := registry.acquire(ctx, peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeApp, requestID: "req-3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if thirdLease.leaseID == "" {
+		t.Fatal("third lease ID empty")
+	}
+	if resolver.callCount() != 2 {
+		t.Fatalf("resolver calls = %d, want 2", resolver.callCount())
+	}
+}
+
+func TestPeerConnectionRegistryRedialReleasesTransportWhenNoLeasesAndWaiterCancels(t *testing.T) {
+	target := newTestPeerID(t)
+	unblock := make(chan struct{})
+	started := make(chan struct{})
+	resolver := &fakeRegistryResolver{
+		result: peer.AddrInfo{ID: target, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/4001")}},
+	}
+	transport := &healthSwitchableTransportLease{healthy: true}
+	dialer := &fixedTransportRegistryDialer{transport: transport}
+	registry, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	firstLease, err := registry.acquire(ctx, peerConnectionAcquireRequest{
+		target: target, purpose: peerConnectionPurposeNAS, requestID: "req-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	transport.mu.Lock()
+	transport.healthy = false
+	transport.mu.Unlock()
+
+	resolver.mu.Lock()
+	resolver.unblock = unblock
+	resolver.started = started
+	resolver.start = sync.Once{}
+	resolver.mu.Unlock()
+
+	cancelCtx, cancelAcquire := context.WithCancel(ctx)
+	acquireDone := make(chan error, 1)
+	go func() {
+		_, err := registry.acquire(cancelCtx, peerConnectionAcquireRequest{
+			target: target, purpose: peerConnectionPurposeMailbox, requestID: "req-2",
+		})
+		acquireDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for redial to start")
+	}
+
+	registry.mu.Lock()
+	state := registry.peers[target]
+	if state == nil || state.dialing == nil {
+		registry.mu.Unlock()
+		t.Fatal("state or dialing is nil")
+	}
+	dialDone := state.dialing.done
+	registry.mu.Unlock()
+
+	cancelAcquire()
+	err = <-acquireDone
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled acquire error = %v, want context.Canceled", err)
+	}
+
+	if err := registry.release(firstLease.leaseID); err != nil {
+		t.Fatal(err)
+	}
+	if transport.getReleaseCalls() != 0 {
+		t.Fatalf("transport releaseCalls during dialing = %d, want 0", transport.getReleaseCalls())
+	}
+
+	close(unblock)
+
+	select {
+	case <-dialDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for dial.done")
+	}
+
+	if transport.getReleaseCalls() != 1 {
+		t.Fatalf("transport releaseCalls = %d, want exactly 1 out-of-lock release", transport.getReleaseCalls())
+	}
+	registry.mu.Lock()
+	_, peerExists := registry.peers[target]
+	registry.mu.Unlock()
+	if peerExists {
+		t.Fatal("registry peer entry was not deleted")
+	}
+	if registry.hasLease(firstLease.leaseID) {
+		t.Fatal("registry still has first lease")
+	}
+}

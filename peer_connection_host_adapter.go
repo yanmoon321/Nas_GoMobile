@@ -23,8 +23,9 @@ type peerConnectionHost interface {
 }
 
 type hostPeerConnectionDialer struct {
-	host    peerConnectionHost
-	manager connmgr.ConnManager
+	host          peerConnectionHost
+	manager       connmgr.ConnManager
+	connectedness func(peer.ID) network.Connectedness
 }
 
 func newHostPeerConnectionDialer(host peerConnectionHost) (*hostPeerConnectionDialer, error) {
@@ -35,7 +36,22 @@ func newHostPeerConnectionDialer(host peerConnectionHost) (*hostPeerConnectionDi
 	if isNilResolverDependency(manager) {
 		return nil, errPeerConnectionHostAdapterInvalid
 	}
-	return &hostPeerConnectionDialer{host: host, manager: manager}, nil
+	var connectedness func(peer.ID) network.Connectedness
+	if checker, ok := host.(interface{ Network() network.Network }); ok {
+		net := checker.Network()
+		if !isNilResolverDependency(net) {
+			connectedness = net.Connectedness
+		}
+	} else if checker, ok := host.(interface {
+		Connectedness(peer.ID) network.Connectedness
+	}); ok {
+		connectedness = checker.Connectedness
+	}
+	return &hostPeerConnectionDialer{
+		host:          host,
+		manager:       manager,
+		connectedness: connectedness,
+	}, nil
 }
 
 func (d *hostPeerConnectionDialer) connect(ctx context.Context, dialSet resolvedDialSet) (peerConnectionTransportLease, error) {
@@ -66,7 +82,13 @@ func (d *hostPeerConnectionDialer) connect(ctx context.Context, dialSet resolved
 		d.manager.Unprotect(dialSet.peerID, tag)
 		return nil, err
 	}
-	return &hostPeerConnectionTransportLease{manager: d.manager, target: dialSet.peerID, tag: tag}, nil
+	return &hostPeerConnectionTransportLease{
+		host:          d.host,
+		manager:       d.manager,
+		target:        dialSet.peerID,
+		tag:           tag,
+		connectedness: d.connectedness,
+	}, nil
 }
 
 func registryEphemeralDialAddrs(dialSet resolvedDialSet) ([]ma.Multiaddr, error) {
@@ -94,10 +116,41 @@ func registryEphemeralDialAddrs(dialSet resolvedDialSet) ([]ma.Multiaddr, error)
 }
 
 type hostPeerConnectionTransportLease struct {
-	manager connmgr.ConnManager
-	target  peer.ID
-	tag     string
-	once    sync.Once
+	host          peerConnectionHost
+	manager       connmgr.ConnManager
+	target        peer.ID
+	tag           string
+	connectedness func(peer.ID) network.Connectedness
+	once          sync.Once
+}
+
+func (l *hostPeerConnectionTransportLease) isHealthy() bool {
+	if l == nil {
+		return false
+	}
+	if l.connectedness != nil {
+		connectedness := l.connectedness(l.target)
+		return connectedness == network.Connected || connectedness == network.Limited
+	}
+	return true
+}
+
+func (l *hostPeerConnectionTransportLease) redial(ctx context.Context, dialSet resolvedDialSet) error {
+	if l == nil || ctx == nil || isNilResolverDependency(l.host) || isNilResolverDependency(l.manager) {
+		return errPeerConnectionHostAdapterInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dialSet.peerID != l.target {
+		return errPeerConnectionHostAdapterInvalid
+	}
+	addrs, err := registryEphemeralDialAddrs(dialSet)
+	if err != nil {
+		return err
+	}
+	dialCtx := network.WithDialPeerAddrs(ctx, addrs)
+	return l.host.Connect(dialCtx, peer.AddrInfo{ID: dialSet.peerID})
 }
 
 func (l *hostPeerConnectionTransportLease) release() error {
