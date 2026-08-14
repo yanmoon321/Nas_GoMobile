@@ -125,6 +125,15 @@ func (n *MobileNode) doConnectWithAttempt(relayAddr string, nasPeerID string, fo
 		return false, fmt.Errorf("libp2p network unavailable")
 	}
 
+	// Non-forced v1 attempts carrying only a target PeerID route through the
+	// Host-owned PeerConnectionRegistry (peer ID discovery) instead of the
+	// hard-coded legacy Relay A. Forced and explicit-relay transactions stay on
+	// the legacy target-circuit path.
+	if !force && strings.TrimSpace(relayAddr) == "" &&
+		strings.TrimSpace(nasPeerID) != "" && strings.TrimSpace(connectionAttemptID) != "" {
+		return n.connectViaPeerConnectionRegistry(attemptCtx, h, trace, nasPeerID, connectionAttemptID)
+	}
+
 	relayInfo, err := parseRelayAddrInfo(relayAddr)
 	if err != nil {
 		logConnectTrace(trace, "解析中继地址失败: %v", err)

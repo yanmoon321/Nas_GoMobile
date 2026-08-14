@@ -83,8 +83,63 @@ func (n *MobileNode) DisconnectTarget() (err error) {
 	targetPeerID := n.targetPeer.ID
 	targetPeerIDStr := targetPeerID.String()
 	connectionAttemptID := n.captureDisconnectAttemptLocked(targetPeerIDStr)
+	leaseID := n.mainNASLeaseID
+	leaseTarget := n.mainNASLeaseTarget
+	bindingRuntime := n.mainNASLeaseRuntime
+	currentRuntime := n.identifyRuntime
+	hostInstanceID := n.hostInstanceID
+	attemptPeerID := n.activeTargetAttemptPeerID
 	n.mu.Unlock()
 	logConnectTrace(trace, "DisconnectTarget: 断开 target=%s", targetPeerID)
+
+	// Registry-backed main NAS connection: release only the nas lease. The
+	// registry keeps the shared transport while another purpose still holds a
+	// lease, and a failed transport release stays retryable under the same lease.
+	if leaseID != "" && bindingRuntime != nil && bindingRuntime == currentRuntime &&
+		bindingRuntime.registry != nil && hostInstanceID == bindingRuntime.hostInstanceID {
+		if relErr := bindingRuntime.releasePeerConnection(leaseID); relErr != nil {
+			logConnectTrace(trace, "DisconnectTarget: 释放主 NAS lease 失败: %v（保留 lease 供重试）", relErr)
+			return relErr
+		}
+		n.mu.Lock()
+		bindingCurrent := n.mainNASLeaseID == leaseID &&
+			n.mainNASLeaseTarget == leaseTarget &&
+			n.mainNASLeaseRuntime == bindingRuntime
+		if bindingCurrent {
+			n.mainNASLeaseID = ""
+			n.mainNASLeaseTarget = peer.ID("")
+			n.mainNASLeaseRuntime = nil
+		}
+		stateCurrent := bindingCurrent &&
+			n.h == h &&
+			n.hostInstanceID == hostInstanceID &&
+			n.identifyRuntime == currentRuntime &&
+			n.targetPeer.ID == targetPeerID &&
+			n.activeTargetAttemptID == connectionAttemptID &&
+			n.activeTargetAttemptPeerID == attemptPeerID
+		transactionCurrent := stateCurrent && leaseTarget == targetPeerID
+		if transactionCurrent {
+			n.clearDirectPathTraceForPeerLocked(targetPeerID)
+			n.targetPeer = peer.AddrInfo{}
+			n.clearActiveTargetAttemptIfCurrentLocked(connectionAttemptID)
+		}
+		n.mu.Unlock()
+		if leaseTarget == targetPeerID {
+			logConnectTrace(trace, "DisconnectTarget: 已释放主 NAS lease target=%s", targetPeerID)
+			if transactionCurrent {
+				n.emitCapturedDisconnectState(targetPeerIDStr, connectionAttemptID, "disconnect_target")
+			}
+			return nil
+		}
+		if !stateCurrent {
+			logConnectTrace(trace, "DisconnectTarget: 旧主 NAS lease 已释放，但当前 target/attempt 已变化；跳过 legacy target 清理")
+			return nil
+		}
+		// A successful explicit legacy transaction may have replaced targetPeer
+		// before this old Registry lease was released. The main lease is already
+		// cleared above; continue with the legacy target cleanup below.
+		logConnectTrace(trace, "DisconnectTarget: 已清理旧主 NAS lease target=%s", leaseTarget)
+	}
 
 	forceDisconnectPeerOnHost(h, targetPeerID, trace)
 	waitForPeerDisconnectedOnHost(h, targetPeerID, trace, peerDisconnectTimeout)

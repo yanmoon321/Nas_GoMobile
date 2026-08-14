@@ -335,7 +335,14 @@ type MobileNode struct {
 	proxySrv   *http.Server  //代理服务器实例
 	targetPeer peer.AddrInfo //目标节点信息
 	relayPeer  peer.AddrInfo // 当前连接的中继节点信息
-	mu         sync.RWMutex  // 读写锁提升并发性能
+	// mainNASLease 是主 NAS v1 经 PeerConnectionRegistry 获取并持有的 lease；
+	// 连接 goroutine 结束后仍由 Registry 保留，仅 DisconnectTarget 释放。
+	// mainNASLeaseRuntime 记录所属 identifyHostRuntime，Stop/restart 后旧 runtime
+	// 的 binding 不得在新 Host 下触发 Registry-backed Disconnect。
+	mainNASLeaseID      string
+	mainNASLeaseTarget  peer.ID
+	mainNASLeaseRuntime *identifyHostRuntime
+	mu                  sync.RWMutex // 读写锁提升并发性能
 	// connectMu serializes destructive connection side effects. It is separate
 	// from mu so libp2p dials never block state snapshots, path events, or
 	// cancellation.

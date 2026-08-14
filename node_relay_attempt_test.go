@@ -3691,3 +3691,590 @@ func TestLockedTransportEventDispatchesWithoutWaitingForConnectionLock(t *testin
 	}
 	node.mu.Unlock()
 }
+
+// RED/GREEN: ConnectToRelayV1 with an empty relayAddr must route the main NAS
+// target through the Host-owned PeerConnectionRegistry (peer ID discovery), not
+// the hard-coded legacy Relay A. The nas lease must stay active after the
+// connect goroutine ends, and DisconnectTarget must release only the main NAS
+// lease, keeping the shared transport alive while another purpose still holds
+// a lease. The local host has no transports, so any legacy dial fails locally.
+func TestConnectToRelayV1WithoutRelayUsesPeerConnectionRegistry(t *testing.T) {
+	local, err := libp2p.New(libp2p.NoListenAddrs, libp2p.NoTransports)
+	if err != nil {
+		t.Fatalf("new host: %v", err)
+	}
+	defer local.Close()
+	runtime := newIdentifyHostRuntimeForTest(t, local)
+
+	target := newTestPeerID(t)
+	resolver := &fakeRegistryResolver{
+		started: make(chan struct{}),
+		result: peer.AddrInfo{ID: target, Addrs: []multiaddr.Multiaddr{
+			multiaddr.StringCast("/ip4/127.0.0.1/tcp/4001"),
+		}},
+	}
+	dialer := &fakeRegistryDialer{}
+	fake, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      func() time.Time { return time.Now() },
+	})
+	if err != nil {
+		t.Fatalf("new fake registry: %v", err)
+	}
+	if err := runtime.registry.close(context.Background()); err != nil {
+		t.Fatalf("close original registry: %v", err)
+	}
+	runtime.registry = fake
+
+	node := NewMobileNode()
+	defer node.Stop()
+	node.mu.Lock()
+	node.h = local
+	node.hostInstanceID = runtime.hostInstanceID
+	node.identifyRuntime = runtime
+	node.mu.Unlock()
+
+	handler := &pathEventCaptureHandler{messages: make(chan string, 16)}
+	node.SetMessageHandler(handler)
+
+	ack, err := node.ConnectToRelayV1("", target.String(), "attempt-empty-relay-registry", "test_empty_relay_registry")
+	if err != nil {
+		t.Fatalf("ConnectToRelayV1: %v", err)
+	}
+	if ack == nil || !ack.Accepted || ack.ConnectionAttemptID != "attempt-empty-relay-registry" {
+		t.Fatalf("ack = %+v, want accepted", ack)
+	}
+
+	// connect_complete with correct target projection and lease held.
+	deadline := time.After(2 * time.Second) // deadlock guard only; no sleeps
+	connected := false
+	for !connected {
+		select {
+		case msg := <-handler.messages:
+			var event PathEvent
+			if err := json.Unmarshal([]byte(msg), &event); err != nil {
+				t.Fatalf("unmarshal path event: %v", err)
+			}
+			if event.ConnectionAttemptID == "attempt-empty-relay-registry" && event.NetworkStatus == "connected" {
+				connected = true
+			}
+		case <-deadline:
+			t.Fatal("no connect_complete path event")
+		}
+	}
+	node.mu.RLock()
+	gotTarget := node.targetPeer.ID
+	leaseID := node.mainNASLeaseID
+	bindingRuntime := node.mainNASLeaseRuntime
+	node.mu.RUnlock()
+	if gotTarget != target {
+		t.Fatalf("target projection = %s, want %s", gotTarget, target)
+	}
+	if leaseID == "" {
+		t.Fatal("main NAS lease ID not held")
+	}
+	if bindingRuntime != runtime {
+		t.Fatalf("main NAS lease runtime = %p, want %p", bindingRuntime, runtime)
+	}
+
+	// resolver/dialer exactly once.
+	if got := resolver.callCount(); got != 1 {
+		t.Fatalf("resolver calls = %d, want exactly 1", got)
+	}
+	if got := dialer.callCount(); got != 1 {
+		t.Fatalf("dialer calls = %d, want exactly 1", got)
+	}
+
+	// main NAS lease still active after the connect goroutine ended.
+	if !runtime.registry.hasLease(leaseID) {
+		t.Fatal("main NAS lease is not active after connect completed")
+	}
+
+	// another-purpose lease on the same target reuses the shared transport.
+	appLease, err := node.AcquirePeerConnectionV1(target.String(), "app", "app-request")
+	if err != nil {
+		t.Fatalf("acquire app lease: %v", err)
+	}
+	if !runtime.registry.hasLease(appLease.LeaseID) {
+		t.Fatal("app lease is not active")
+	}
+	if got := resolver.callCount(); got != 1 {
+		t.Fatalf("resolver calls after app acquire = %d, want 1", got)
+	}
+	if got := dialer.callCount(); got != 1 {
+		t.Fatalf("dialer calls after app acquire = %d, want 1", got)
+	}
+	if got := dialer.transport.releaseCount(); got != 0 {
+		t.Fatalf("transport releases before disconnect = %d, want 0", got)
+	}
+
+	// DisconnectTarget releases only the main NAS lease.
+	if err := node.DisconnectTarget(); err != nil {
+		t.Fatalf("DisconnectTarget: %v", err)
+	}
+	if runtime.registry.hasLease(leaseID) {
+		t.Fatal("main NAS lease still active after DisconnectTarget")
+	}
+	node.mu.RLock()
+	gotMain := node.mainNASLeaseID
+	gotMainTarget := node.mainNASLeaseTarget
+	gotMainRuntime := node.mainNASLeaseRuntime
+	gotProj := node.targetPeer.ID
+	gotAttemptID := node.activeTargetAttemptID
+	gotAttemptPeer := node.activeTargetAttemptPeerID
+	node.mu.RUnlock()
+	if gotMain != "" {
+		t.Fatal("main NAS lease binding not cleared")
+	}
+	if gotMainTarget != "" {
+		t.Fatal("main NAS lease target not cleared")
+	}
+	if gotMainRuntime != nil {
+		t.Fatal("main NAS lease runtime not cleared")
+	}
+	if gotProj != "" {
+		t.Fatalf("target projection = %s, want cleared", gotProj)
+	}
+	if gotAttemptID != "" || gotAttemptPeer != "" {
+		t.Fatal("active target attempt not cleared")
+	}
+	if !runtime.registry.hasLease(appLease.LeaseID) {
+		t.Fatal("app lease released by DisconnectTarget")
+	}
+	if got := dialer.transport.releaseCount(); got != 0 {
+		t.Fatalf("shared transport released with main lease = %d, want 0", got)
+	}
+}
+
+// RED/GREEN regression: a failed Registry release must surface its error while
+// preserving the main NAS binding, target projection, active attempt, and the
+// last emitted path-event sequence/status. No disconnected event is emitted.
+func TestDisconnectTargetKeepsBindingWhenRegistryReleaseFails(t *testing.T) {
+	local, err := libp2p.New(libp2p.NoListenAddrs, libp2p.NoTransports)
+	if err != nil {
+		t.Fatalf("new host: %v", err)
+	}
+	defer local.Close()
+	runtime := newIdentifyHostRuntimeForTest(t, local)
+
+	target := newTestPeerID(t)
+	resolver := &fakeRegistryResolver{result: peer.AddrInfo{ID: target, Addrs: []multiaddr.Multiaddr{
+		multiaddr.StringCast("/ip4/127.0.0.1/tcp/4001"),
+	}}}
+	releaseErr := errors.New("registry transport release failed")
+	dialer := &fixedTransportRegistryDialer{transport: &flakyRegistryTransportLease{failures: 1, err: releaseErr}}
+	fake, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      func() time.Time { return time.Now() },
+	})
+	if err != nil {
+		t.Fatalf("new fake registry: %v", err)
+	}
+	if err := runtime.registry.close(context.Background()); err != nil {
+		t.Fatalf("close original registry: %v", err)
+	}
+	runtime.registry = fake
+
+	node := NewMobileNode()
+	defer node.Stop()
+	node.mu.Lock()
+	node.h = local
+	node.hostInstanceID = runtime.hostInstanceID
+	node.identifyRuntime = runtime
+	node.mu.Unlock()
+
+	handler := &pathEventCaptureHandler{messages: make(chan string, 16)}
+	node.SetMessageHandler(handler)
+
+	ack, err := node.ConnectToRelayV1("", target.String(), "attempt-release-fail", "test_release_fail")
+	if err != nil {
+		t.Fatalf("ConnectToRelayV1: %v", err)
+	}
+	if ack == nil || !ack.Accepted || ack.ConnectionAttemptID != "attempt-release-fail" {
+		t.Fatalf("ack = %+v, want accepted", ack)
+	}
+
+	deadline := time.After(2 * time.Second) // deadlock guard only; no sleeps
+	connected := false
+	for !connected {
+		select {
+		case msg := <-handler.messages:
+			var event PathEvent
+			if err := json.Unmarshal([]byte(msg), &event); err != nil {
+				t.Fatalf("unmarshal path event: %v", err)
+			}
+			if event.ConnectionAttemptID == "attempt-release-fail" && event.NetworkStatus == "connected" {
+				connected = true
+			}
+		case <-deadline:
+			t.Fatal("no connect_complete path event")
+		}
+	}
+
+	node.mu.RLock()
+	leaseID := node.mainNASLeaseID
+	leaseTarget := node.mainNASLeaseTarget
+	leaseRuntime := node.mainNASLeaseRuntime
+	proj := node.targetPeer.ID
+	attemptID := node.activeTargetAttemptID
+	seqBefore := node.pathEventSequence.Load()
+	statusBefore := node.lastPathEventStatus
+	node.mu.RUnlock()
+
+	if err := node.DisconnectTarget(); !errors.Is(err, releaseErr) {
+		t.Fatalf("DisconnectTarget error = %v, want %v", err, releaseErr)
+	}
+
+	node.mu.RLock()
+	gotLeaseID := node.mainNASLeaseID
+	gotLeaseTarget := node.mainNASLeaseTarget
+	gotLeaseRuntime := node.mainNASLeaseRuntime
+	gotProj := node.targetPeer.ID
+	gotAttempt := node.activeTargetAttemptID
+	gotSeq := node.pathEventSequence.Load()
+	gotStatus := node.lastPathEventStatus
+	node.mu.RUnlock()
+
+	if gotLeaseID != leaseID || gotLeaseTarget != leaseTarget || gotLeaseRuntime != leaseRuntime {
+		t.Fatal("main NAS binding changed on release failure")
+	}
+	if gotProj != proj {
+		t.Fatalf("target projection changed on release failure: %s -> %s", proj, gotProj)
+	}
+	if gotAttempt != attemptID {
+		t.Fatalf("active attempt changed on release failure: %s -> %s", attemptID, gotAttempt)
+	}
+	if gotSeq != seqBefore {
+		t.Fatalf("path event sequence advanced on release failure: %d -> %d", seqBefore, gotSeq)
+	}
+	if gotStatus != statusBefore {
+		t.Fatalf("path event status changed on release failure: %q -> %q", statusBefore, gotStatus)
+	}
+	if statusBefore != "connected" {
+		t.Fatalf("path event status before disconnect = %q, want connected", statusBefore)
+	}
+}
+
+// RED/GREEN: a Registry release that blocks must not pollute a same-target
+// attempt accepted while the release is in flight. The old binding is cleared
+// (it was really released), but the target projection, the new active attempt,
+// and the path-event sequence/status are left untouched; no old disconnected
+// event is emitted.
+func TestDisconnectTargetDoesNotPolluteNewAttemptDuringRegistryRelease(t *testing.T) {
+	local, err := libp2p.New(libp2p.NoListenAddrs, libp2p.NoTransports)
+	if err != nil {
+		t.Fatalf("new host: %v", err)
+	}
+	defer local.Close()
+	runtime := newIdentifyHostRuntimeForTest(t, local)
+
+	target := newTestPeerID(t)
+	resolver := &fakeRegistryResolver{result: peer.AddrInfo{ID: target, Addrs: []multiaddr.Multiaddr{
+		multiaddr.StringCast("/ip4/127.0.0.1/tcp/4001"),
+	}}}
+	blocking := &blockingRegistryTransportLease{started: make(chan struct{}), unblock: make(chan struct{})}
+	dialer := &fixedTransportRegistryDialer{transport: blocking}
+	fake, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   dialer,
+		now:      func() time.Time { return time.Now() },
+	})
+	if err != nil {
+		t.Fatalf("new fake registry: %v", err)
+	}
+	if err := runtime.registry.close(context.Background()); err != nil {
+		t.Fatalf("close original registry: %v", err)
+	}
+	runtime.registry = fake
+
+	node := NewMobileNode()
+	defer node.Stop()
+	node.mu.Lock()
+	node.h = local
+	node.hostInstanceID = runtime.hostInstanceID
+	node.identifyRuntime = runtime
+	node.mu.Unlock()
+
+	handler := &pathEventCaptureHandler{messages: make(chan string, 16)}
+	node.SetMessageHandler(handler)
+
+	ack, err := node.ConnectToRelayV1("", target.String(), "attempt-old", "test_old")
+	if err != nil {
+		t.Fatalf("ConnectToRelayV1: %v", err)
+	}
+	if ack == nil || !ack.Accepted {
+		t.Fatalf("ack = %+v, want accepted", ack)
+	}
+
+	deadline := time.After(2 * time.Second) // deadlock guard only; no sleeps
+	connected := false
+	for !connected {
+		select {
+		case msg := <-handler.messages:
+			var event PathEvent
+			if err := json.Unmarshal([]byte(msg), &event); err != nil {
+				t.Fatalf("unmarshal path event: %v", err)
+			}
+			if event.ConnectionAttemptID == "attempt-old" && event.NetworkStatus == "connected" {
+				connected = true
+			}
+		case <-deadline:
+			t.Fatal("no connect_complete path event")
+		}
+	}
+
+	// Start disconnect; it blocks inside the Registry transport release.
+	done := make(chan error, 1)
+	go func() { done <- node.DisconnectTarget() }()
+
+	// Wait until the release is blocked, then simulate a same-target replacement
+	// attempt accepted while the old release is still in flight.
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("registry release did not start")
+	}
+	node.mu.Lock()
+	node.activeTargetAttemptID = "attempt-new"
+	node.activeTargetAttemptPeerID = target.String()
+	proj := node.targetPeer.ID
+	seqBefore := node.pathEventSequence.Load()
+	statusBefore := node.lastPathEventStatus
+	node.mu.Unlock()
+
+	close(blocking.unblock)
+	if err := <-done; err != nil {
+		t.Fatalf("DisconnectTarget: %v", err)
+	}
+
+	node.mu.RLock()
+	gotLeaseID := node.mainNASLeaseID
+	gotLeaseTarget := node.mainNASLeaseTarget
+	gotLeaseRuntime := node.mainNASLeaseRuntime
+	gotProj := node.targetPeer.ID
+	gotAttemptID := node.activeTargetAttemptID
+	gotAttemptPeer := node.activeTargetAttemptPeerID
+	gotSeq := node.pathEventSequence.Load()
+	gotStatus := node.lastPathEventStatus
+	node.mu.RUnlock()
+
+	if gotLeaseID != "" || gotLeaseTarget != "" || gotLeaseRuntime != nil {
+		t.Fatal("released main NAS binding not cleared")
+	}
+	if gotProj != proj {
+		t.Fatalf("target projection changed: %s -> %s", proj, gotProj)
+	}
+	if gotAttemptID != "attempt-new" || gotAttemptPeer != target.String() {
+		t.Fatalf("new active attempt not preserved: (%s, %s)", gotAttemptID, gotAttemptPeer)
+	}
+	if gotSeq != seqBefore {
+		t.Fatalf("path event sequence advanced: %d -> %d", seqBefore, gotSeq)
+	}
+	if gotStatus != statusBefore {
+		t.Fatalf("path event status changed: %q -> %q", statusBefore, gotStatus)
+	}
+	if statusBefore != "connected" {
+		t.Fatalf("path event status before disconnect = %q, want connected", statusBefore)
+	}
+}
+
+// RED/GREEN: when a successful explicit legacy transaction replaces the
+// target projection, the previous Registry-owned main NAS lease is no longer
+// keyed by the current target. DisconnectTarget must still release that stale
+// main lease, while preserving an app lease and its shared transport.
+func TestDisconnectTargetReleasesMainLeaseAfterLegacyTargetSwitch(t *testing.T) {
+	local, err := libp2p.New(libp2p.NoListenAddrs, libp2p.NoTransports)
+	if err != nil {
+		t.Fatalf("new host: %v", err)
+	}
+	defer local.Close()
+	runtime := newIdentifyHostRuntimeForTest(t, local)
+
+	oldTarget := newTestPeerID(t)
+	newTarget := newTestPeerID(t)
+	transport := &fakeRegistryTransportLease{}
+	fake, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: &fakeRegistryResolver{result: peer.AddrInfo{ID: oldTarget, Addrs: []multiaddr.Multiaddr{
+			multiaddr.StringCast("/ip4/127.0.0.1/tcp/4001"),
+		}}},
+		dialer: &fixedTransportRegistryDialer{transport: transport},
+		now:    func() time.Time { return time.Now() },
+	})
+	if err != nil {
+		t.Fatalf("new fake registry: %v", err)
+	}
+	if err := runtime.registry.close(context.Background()); err != nil {
+		t.Fatalf("close original registry: %v", err)
+	}
+	runtime.registry = fake
+
+	node := NewMobileNode()
+	defer node.Stop()
+	node.mu.Lock()
+	node.h = local
+	node.hostInstanceID = runtime.hostInstanceID
+	node.identifyRuntime = runtime
+	node.mu.Unlock()
+
+	mainLease, err := node.AcquirePeerConnectionV1(oldTarget.String(), "nas", "legacy-switch-main")
+	if err != nil {
+		t.Fatalf("acquire main lease: %v", err)
+	}
+	appLease, err := node.AcquirePeerConnectionV1(oldTarget.String(), "app", "legacy-switch-app")
+	if err != nil {
+		t.Fatalf("acquire app lease: %v", err)
+	}
+
+	// Reproduce the committed state immediately before the explicit legacy
+	// target connection replaces the projection. The commit helper is the same
+	// target mutation used by the legacy relay path, without a network fixture.
+	node.mu.Lock()
+	node.activeTargetAttemptID = "attempt-old"
+	node.activeTargetAttemptPeerID = oldTarget.String()
+	node.mainNASLeaseID = mainLease.LeaseID
+	node.mainNASLeaseTarget = oldTarget
+	node.mainNASLeaseRuntime = runtime
+	node.targetPeer = peer.AddrInfo{ID: oldTarget}
+	node.activeTargetAttemptID = "attempt-legacy"
+	node.activeTargetAttemptPeerID = newTarget.String()
+	node.mu.Unlock()
+	if err := node.commitTargetPeerForAttempt(local, newTarget, nil, "attempt-legacy"); err != nil {
+		t.Fatalf("commit explicit legacy target: %v", err)
+	}
+
+	if !runtime.registry.hasLease(mainLease.LeaseID) {
+		t.Fatal("main lease unexpectedly disappeared before disconnect")
+	}
+	if node.targetPeer.ID == oldTarget {
+		t.Fatal("legacy target switch did not replace target projection")
+	}
+
+	if err := node.DisconnectTarget(); err != nil {
+		t.Fatalf("DisconnectTarget: %v", err)
+	}
+	if runtime.registry.hasLease(mainLease.LeaseID) {
+		t.Fatal("stale main NAS lease survived DisconnectTarget after legacy target switch")
+	}
+	if !runtime.registry.hasLease(appLease.LeaseID) {
+		t.Fatal("DisconnectTarget released the app lease")
+	}
+	if got := transport.releaseCount(); got != 0 {
+		t.Fatalf("shared transport releases = %d, want 0 while app lease remains", got)
+	}
+	node.mu.RLock()
+	gotLeaseID := node.mainNASLeaseID
+	gotLeaseTarget := node.mainNASLeaseTarget
+	gotLeaseRuntime := node.mainNASLeaseRuntime
+	node.mu.RUnlock()
+	if gotLeaseID != "" || gotLeaseTarget != "" || gotLeaseRuntime != nil {
+		t.Fatal("stale main NAS lease binding not cleared")
+	}
+}
+
+// RED/GREEN: releasing a stale Registry lease may block while a replacement
+// v1 attempt for the current legacy target is accepted. Once the old lease is
+// released, the stale disconnect must fence on host/runtime/target/attempt and
+// leave the replacement target and its events untouched.
+func TestDisconnectTargetStaleLeaseDoesNotPolluteReplacementAttempt(t *testing.T) {
+	local, err := libp2p.New(libp2p.NoListenAddrs, libp2p.NoTransports)
+	if err != nil {
+		t.Fatalf("new host: %v", err)
+	}
+	defer local.Close()
+	runtime := newIdentifyHostRuntimeForTest(t, local)
+
+	oldTarget := newTestPeerID(t)
+	newTarget := newTestPeerID(t)
+	blocking := &blockingRegistryTransportLease{started: make(chan struct{}), unblock: make(chan struct{})}
+	resolver := &fakeRegistryResolver{result: peer.AddrInfo{ID: oldTarget, Addrs: []multiaddr.Multiaddr{
+		multiaddr.StringCast("/ip4/127.0.0.1/tcp/4001"),
+	}}}
+	fake, err := newPeerConnectionRegistry(peerConnectionRegistryConfig{
+		resolver: resolver,
+		dialer:   &fixedTransportRegistryDialer{transport: blocking},
+		now:      func() time.Time { return time.Now() },
+	})
+	if err != nil {
+		t.Fatalf("new fake registry: %v", err)
+	}
+	if err := runtime.registry.close(context.Background()); err != nil {
+		t.Fatalf("close original registry: %v", err)
+	}
+	runtime.registry = fake
+
+	node := NewMobileNode()
+	defer func() {
+		select {
+		case <-blocking.unblock:
+		default:
+			close(blocking.unblock)
+		}
+		node.Stop()
+	}()
+	node.mu.Lock()
+	node.h = local
+	node.hostInstanceID = runtime.hostInstanceID
+	node.identifyRuntime = runtime
+	node.mu.Unlock()
+
+	mainLease, err := node.AcquirePeerConnectionV1(oldTarget.String(), "nas", "legacy-switch-main")
+	if err != nil {
+		t.Fatalf("acquire main lease: %v", err)
+	}
+	node.mu.Lock()
+	node.mainNASLeaseID = mainLease.LeaseID
+	node.mainNASLeaseTarget = oldTarget
+	node.mainNASLeaseRuntime = runtime
+	node.targetPeer = peer.AddrInfo{ID: newTarget}
+	node.activeTargetAttemptID = "attempt-legacy"
+	node.activeTargetAttemptPeerID = newTarget.String()
+	node.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() { done <- node.DisconnectTarget() }()
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale lease release did not start")
+	}
+
+	node.mu.Lock()
+	node.activeTargetAttemptID = "attempt-new"
+	node.activeTargetAttemptPeerID = newTarget.String()
+	projectionBefore := node.targetPeer.ID
+	sequenceBefore := node.pathEventSequence.Load()
+	statusBefore := node.lastPathEventStatus
+	node.mu.Unlock()
+	close(blocking.unblock)
+	if err := <-done; err != nil {
+		t.Fatalf("DisconnectTarget: %v", err)
+	}
+
+	node.mu.RLock()
+	gotLeaseID := node.mainNASLeaseID
+	gotLeaseTarget := node.mainNASLeaseTarget
+	gotLeaseRuntime := node.mainNASLeaseRuntime
+	gotTarget := node.targetPeer.ID
+	gotAttemptID := node.activeTargetAttemptID
+	gotAttemptPeer := node.activeTargetAttemptPeerID
+	gotSequence := node.pathEventSequence.Load()
+	gotStatus := node.lastPathEventStatus
+	node.mu.RUnlock()
+	if gotLeaseID != "" || gotLeaseTarget != "" || gotLeaseRuntime != nil {
+		t.Fatal("released stale main NAS binding not cleared")
+	}
+	if gotTarget != projectionBefore {
+		t.Fatalf("replacement target projection changed: %s -> %s", projectionBefore, gotTarget)
+	}
+	if gotAttemptID != "attempt-new" || gotAttemptPeer != newTarget.String() {
+		t.Fatalf("replacement attempt = (%s, %s), want attempt-new/%s", gotAttemptID, gotAttemptPeer, newTarget)
+	}
+	if gotSequence != sequenceBefore {
+		t.Fatalf("path event sequence changed: %d -> %d", sequenceBefore, gotSequence)
+	}
+	if gotStatus != statusBefore {
+		t.Fatalf("path event status changed: %q -> %q", statusBefore, gotStatus)
+	}
+}

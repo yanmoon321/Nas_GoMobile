@@ -101,3 +101,102 @@ func (n *MobileNode) commitRelayPeerForAttempt(h host.Host, targetPeerID peer.ID
 	n.relayPeer = relayInfo
 	return nil
 }
+
+// connectViaPeerConnectionRegistry connects the main NAS target through the
+// Host-owned Registry/Resolver with a purpose=nas lease keyed by the v1 attempt
+// ID. The lease stays active after this goroutine returns so DisconnectTarget
+// can release it; make-before-break replaces a prior main NAS lease only after
+// the new lease is held.
+func (n *MobileNode) connectViaPeerConnectionRegistry(
+	attemptCtx context.Context,
+	h host.Host,
+	trace string,
+	nasPeerID string,
+	connectionAttemptID string,
+) (bool, error) {
+	n.mu.RLock()
+	runtime := n.identifyRuntime
+	hostInstanceID := n.hostInstanceID
+	n.mu.RUnlock()
+	if runtime == nil || runtime.hostInstanceID != hostInstanceID {
+		return false, fmt.Errorf("主 NAS 连接注册不可用")
+	}
+	targetPeerID, err := peer.Decode(nasPeerID)
+	if err != nil {
+		return false, fmt.Errorf("解析NAS节点ID失败: %v", err)
+	}
+	if err := attemptCtx.Err(); err != nil {
+		return false, err
+	}
+	lease, err := runtime.acquirePeerConnection(attemptCtx, peerConnectionAcquireRequest{
+		target:    targetPeerID,
+		purpose:   peerConnectionPurposeNAS,
+		requestID: connectionAttemptID,
+	})
+	if err != nil {
+		logConnectTrace(trace, "主 NAS Registry acquire 失败: %v", err)
+		return false, fmt.Errorf("主 NAS 连接注册失败: %w", err)
+	}
+	if err := attemptCtx.Err(); err != nil {
+		_ = runtime.releasePeerConnection(lease.leaseID)
+		return false, err
+	}
+
+	// Re-check the transaction identity after the acquire side effect: a newer
+	// attempt or host lifecycle change during the dial must not commit this lease.
+	n.mu.Lock()
+	current := n.hostInstanceID == hostInstanceID &&
+		n.identifyRuntime == runtime &&
+		!n.hostStopping &&
+		n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID)
+	previousLeaseID := n.mainNASLeaseID
+	previousLeaseRuntime := n.mainNASLeaseRuntime
+	n.mu.Unlock()
+	if !current {
+		_ = runtime.releasePeerConnection(lease.leaseID)
+		return false, context.Canceled
+	}
+
+	// Make-before-break: release the previous main NAS lease before committing
+	// the new one, but only when it belongs to this same runtime. A lease owned
+	// by an older (closed) runtime was already torn down with its registry.
+	if previousLeaseID != "" && previousLeaseID != lease.leaseID && previousLeaseRuntime == runtime {
+		if relErr := runtime.releasePeerConnection(previousLeaseID); relErr != nil {
+			logConnectTrace(trace, "主 NAS 旧 lease 释放失败: %v（保留旧 lease）", relErr)
+			_ = runtime.releasePeerConnection(lease.leaseID)
+			return false, fmt.Errorf("主 NAS 旧 lease 释放失败: %w", relErr)
+		}
+	}
+
+	// Commit the new lease under the lock. If the old binding was released above,
+	// first verify it still matches what we released, then clear it so a failed
+	// final validation never leaves fields pointing at a released lease.
+	n.mu.Lock()
+	if previousLeaseID != "" && previousLeaseID != lease.leaseID {
+		if n.mainNASLeaseID != previousLeaseID || n.mainNASLeaseRuntime != previousLeaseRuntime {
+			n.mu.Unlock()
+			_ = runtime.releasePeerConnection(lease.leaseID)
+			return false, context.Canceled
+		}
+		n.mainNASLeaseID = ""
+		n.mainNASLeaseTarget = peer.ID("")
+		n.mainNASLeaseRuntime = nil
+	}
+	if attemptCtx.Err() != nil ||
+		n.hostInstanceID != hostInstanceID ||
+		n.identifyRuntime != runtime ||
+		n.hostStopping ||
+		!n.isTargetAttemptCurrentLocked(h, targetPeerID, connectionAttemptID) {
+		n.mu.Unlock()
+		_ = runtime.releasePeerConnection(lease.leaseID)
+		return false, context.Canceled
+	}
+	n.mainNASLeaseID = lease.leaseID
+	n.mainNASLeaseTarget = targetPeerID
+	n.mainNASLeaseRuntime = runtime
+	n.targetPeer = peer.AddrInfo{ID: targetPeerID}
+	n.mu.Unlock()
+
+	logConnectTrace(trace, "主 NAS 经 PeerConnectionRegistry 连接 target=%s", targetPeerID)
+	return true, nil
+}
